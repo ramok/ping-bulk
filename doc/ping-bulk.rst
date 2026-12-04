@@ -837,7 +837,7 @@ Key bindings
     be checked.  The connection carries the same SSH isolation flags as
     ``:mux``.
 
-``:probe <name> [--unit U] [--range MIN:MAX] [--warn N] [--crit N] [--on-fail retry|give-up] [--label TEXT] [--combine A,B,C]``
+``:probe <name> [--unit U] [--range MIN:MAX] [--warn N] [--crit N] [--on-fail retry|give-up] [--label TEXT] [--combine A,B,C] [--text]``
     ``:probe <name> --hosts GLOBS [--warn N] [--crit N]`` declares nothing;
     it overrides the thresholds for the matching hosts (name or ``:resolv``
     alias).  Rules apply in order and a later one wins per field, so one that
@@ -891,6 +891,27 @@ Key bindings
     ``:set ping-view`` needs a single series and so names a member, not the
     group; the details overlay likewise shows the members.
 
+    ``--text`` keeps the reading as the words the command printed — a
+    receiver's mode, the bands it tracks, a firmware string — rather than a
+    number::
+
+        :probe tualmode --text --label Mode
+        :set stats tualmode          # -> Mode
+                                     #    ANTIJAM
+
+    It is a column and one line in the details overlay, under ``Text
+    probes:`` (``Mode:  ANTIJAM   (4s ago)``), and nothing more: a word has
+    nothing to scale, colour by a threshold or draw, so ``--unit``,
+    ``--range``, ``--warn``, ``--crit``, ``--combine`` and ``--hosts`` are
+    refused beside it, a ``--combine`` group refuses it as a member (whichever line comes
+    first), and ``:set ping-view`` refuses it.  Only the latest value is kept.
+    ``-`` or an empty value is a failed read, ``err``, as a non-number is for
+    a number probe; a character that is not printable becomes ``?``, and the
+    text is cut at 80 characters.  The details overlay widens for the line
+    rather than wrapping it.  What the command prints reaches every reader of
+    the web view, an anonymous one under ``:set web-anonymous read-only``
+    included: print a fact, never a secret.
+
     **Declare a probe before the** ``:set stats`` **that names it.**  A hosts
     file is read top to bottom, and a column that is neither a built-in stat
     nor an already-declared probe refuses the whole line, leaving the columns
@@ -908,6 +929,7 @@ Key bindings
         :set stats temp          # a column, latest value
         :set ping-view temp      # the history strip, one cell per reading
         Enter on a host          # current value, spread, and a sparkline
+                                 # (a --text probe: its text and age)
 
     See ``doc/custom-probes.md`` for the design and the alternatives weighed.
 

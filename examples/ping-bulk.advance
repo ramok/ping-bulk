@@ -69,11 +69,17 @@
 # :probe rpm  --unit rpm --range 0:5000 --on-fail give-up
 # :probe gps  --unit s   --range 0:5    --label GPS
 # :probe all  --combine temp,rpm,gps    --label 'temp/rpm/gps'
+# :probe mode --text                    --label Mode
 #
 # --combine puts several readings in ONE column, joined with '/', so three
 # related numbers cost one header instead of three.  The column takes its
 # worst member's colour, and a member with no reading shows '-' in place.
 # The flags that describe a single value belong on the members, not the group.
+#
+# --text keeps a reading that is a word -- a mode, a firmware string -- as the
+# text the command printed: a column and one line under [Enter], with no unit,
+# range, thresholds or strip, and never a --combine member.  '-' is no reading.
+# Whatever it prints is shown to every web viewer: a fact, never a secret.
 #
 # --label sets the column header; without it the name is capitalised, which
 # suits 'temp' but heads a 'gps' column 'Gps'.  It is presentation only --

@@ -509,6 +509,289 @@ class TestProbeOverlay:
 
 
 # ---------------------------------------------------------------------------
+# ':probe <key> --text' — a reading that is a word, not a number
+# ---------------------------------------------------------------------------
+
+class TestTextProbeDeclaration:
+    """A fact a device reports as text (a firmware mode, a band list) has no
+    number to scale, colour or draw, so everything that describes a number is
+    refused beside '--text' rather than silently ignored."""
+
+    def test_declares_a_text_probe(self, app):
+        app._cmd_probe("tualmode --text --label 'Tualcom mode'")
+        d = app.probe_defs['tualmode']
+        assert d.text is True
+        assert d.label == 'Tualcom mode'
+
+    def test_a_number_probe_is_not_text(self, app):
+        app._cmd_probe('temp --range 0:100')
+        assert app.probe_defs['temp'].text is False
+
+    def test_on_fail_still_applies(self, app):
+        app._cmd_probe('tualmode --text --on-fail give-up')
+        assert app.probe_defs['tualmode'].on_fail == 'give-up'
+
+    @pytest.mark.parametrize('flag', ['--unit s', '--range 0:5', '--warn 1',
+                                      '--crit 2'])
+    def test_number_flags_are_refused(self, app, flag):
+        app._cmd_probe(f'tualmode --text {flag}')
+        msg = _last(app)[0]
+        assert flag.split()[0] in msg and '--text' in msg
+        assert 'tualmode' not in app.probe_defs
+
+    def test_text_cannot_be_a_group(self, app):
+        app._cmd_probe('both --text --combine a,b')
+        assert '--text' in _last(app)[0]
+        assert 'both' not in app.probe_defs
+
+    def test_a_group_refuses_a_text_member(self, app):
+        app._cmd_probe('tualmode --text')
+        app._cmd_probe('all --combine tualfw,tualmode')
+        assert 'tualmode' in _last(app)[0]
+        assert 'all' not in app.probe_defs
+
+    def test_a_group_member_cannot_become_text(self, app):
+        """The other order: refused too, so the outcome does not depend on
+        which line the file happens to put first."""
+        app._cmd_probe('all --combine tualfw,tualmode')
+        app._cmd_probe('tualmode --text')
+        assert 'all' in _last(app)[0]
+        assert app.probe_defs['tualmode'].text is False
+
+    def test_a_zero_threshold_is_still_refused(self, app):
+        """0 is a threshold, not "unset"."""
+        app._cmd_probe('tualmode --text --warn 0')
+        assert '--warn' in _last(app)[0]
+        assert 'tualmode' not in app.probe_defs
+
+    def test_changing_the_kind_drops_the_held_readings(self, app, pb):
+        """Numbers held under a probe redeclared --text would reach the
+        overlay's min and average until the reader's next line."""
+        app._cmd_probe('p')
+        m = app.monitors[0]
+        m.probes['p'] = s = pb.ProbeSeries(10)
+        s.add(5.0, time.time())
+        app._cmd_probe('p --text')
+        assert 'p' not in m.probes
+
+    def test_redeclaring_the_same_kind_keeps_the_readings(self, app, pb):
+        """A reload replays every ':probe' line; the history must survive it."""
+        app._cmd_probe('p')
+        m = app.monitors[0]
+        m.probes['p'] = s = pb.ProbeSeries(10)
+        s.add(5.0, time.time())
+        app._cmd_probe('p --label P')
+        assert m.probes['p'] is s
+
+    def test_hosts_rule_is_refused_with_text(self, app):
+        app._cmd_probe('tualmode --hosts x* --text')
+        assert '--text' in _last(app)[0]
+
+    def test_listing_says_text(self, app):
+        app._cmd_probe('tualmode --text')
+        app._cmd_probe('')
+        assert any('tualmode' in t and 'text' in t for t in _last(app, 3))
+
+    def test_probes_tab_says_text(self, app):
+        app._cmd_probe('tualmode --text')
+        tab = '\n'.join(app._build_probes_lines())
+        line = [l for l in tab.split('\n') if 'tualmode' in l][0]
+        assert 'text' in line and 'no range' not in line
+
+
+class TestTextProbeReader:
+
+    def _reader(self, pb, defs=None, retain=50):
+        m = pb.PingMonitor('h')
+        defs = defs if defs is not None else {
+            'tualmode': pb.ProbeDef('tualmode', text=True),
+            'temp': pb.ProbeDef('temp')}
+        return m, pb.ProbeReader(m, 'c', 1, defs, retain=retain)
+
+    def test_the_text_is_kept(self, pb):
+        m, r = self._reader(pb)
+        r._handle_stdout_line('tualmode=ANTIJAM')
+        s = m.probes['tualmode']
+        assert s.last[0] == 'ANTIJAM' and s.state == 'ok' and s.text
+
+    def test_only_the_latest_is_kept(self, pb):
+        """A fact has no trend: one value, like the clock stats, not a series."""
+        m, r = self._reader(pb)
+        r._handle_stdout_line('tualmode=ANTIJAM')
+        r._handle_stdout_line('tualmode=OFF')
+        assert list(m.probes['tualmode'].values) == ['OFF']
+
+    def test_spaces_inside_are_kept(self, pb):
+        m, r = self._reader(pb)
+        r._handle_stdout_line('tualmode=  L1 L2 L5  ')
+        assert m.probes['tualmode'].last[0] == 'L1 L2 L5'
+
+    @pytest.mark.parametrize('raw', ['-', '', '   '])
+    def test_dash_or_nothing_is_a_failed_read(self, pb, raw):
+        """'-' is what a source prints for a unit that did not answer."""
+        m, r = self._reader(pb)
+        r._handle_stdout_line(f'tualmode={raw}')
+        assert m.probes['tualmode'].state == 'err'
+
+    def test_control_characters_never_reach_the_screen(self, pb):
+        m, r = self._reader(pb)
+        r._handle_stdout_line('tualmode=A\x1b[2JB\x07')
+        value = m.probes['tualmode'].last[0]
+        assert value.isprintable() and value.startswith('A') and 'B' in value
+
+    def test_a_long_value_is_capped(self, pb):
+        m, r = self._reader(pb)
+        r._handle_stdout_line('tualmode=' + 'x' * 1000)
+        assert len(m.probes['tualmode'].last[0]) <= pb._PROBE_TEXT_MAX
+
+    def test_number_probes_still_need_numbers(self, pb):
+        m, r = self._reader(pb)
+        r._handle_stdout_line('temp=ANTIJAM')
+        assert m.probes['temp'].state == 'err'
+
+    def test_turning_a_number_into_text_starts_a_new_series(self, pb):
+        """The old readings are numbers: min/avg over them beside a word would
+        raise in the draw."""
+        defs = {'p': pb.ProbeDef('p')}
+        m, r = self._reader(pb, defs)
+        r._handle_stdout_line('p=5')
+        r._handle_stdout_line('p=6')
+        defs['p'] = pb.ProbeDef('p', text=True)
+        r._handle_stdout_line('p=ON')
+        assert list(m.probes['p'].values) == ['ON']
+        assert m.probes['p'].text
+
+    def test_turning_text_into_a_number_starts_a_new_series(self, pb):
+        defs = {'p': pb.ProbeDef('p', text=True)}
+        m, r = self._reader(pb, defs, retain=50)
+        r._handle_stdout_line('p=ON')
+        defs['p'] = pb.ProbeDef('p')
+        r._handle_stdout_line('p=7')
+        s = m.probes['p']
+        assert list(s.values) == [7.0] and not s.text
+        assert s.values.maxlen == 50
+
+    def test_a_failure_also_settles_the_kind(self, pb):
+        defs = {'p': pb.ProbeDef('p')}
+        m, r = self._reader(pb, defs)
+        r._handle_stdout_line('p=5')
+        defs['p'] = pb.ProbeDef('p', text=True)
+        r._fail_all()
+        s = m.probes['p']
+        assert s.text and s.state == 'err' and not s.values
+
+
+class TestTextProbeViews:
+
+    @pytest.fixture
+    def wired(self, app, pb):
+        app._cmd_probe("tualmode --text --label Mode")
+        app._cmd_probe('temp --unit °C --range 20:90 --warn 70 --crit 85')
+        m = app.monitors[0]
+        m.probes['tualmode'] = s = pb.ProbeSeries(1, text=True)
+        s.add('ANTIJAM', time.time() - 4)
+        return app, m
+
+    def test_the_column_shows_the_text(self, wired):
+        app, m = wired
+        assert app._stat_cell(m, 'Mode') == 'ANTIJAM'
+
+    def test_set_stats_takes_a_text_probe(self, wired):
+        app, _ = wired
+        app._cmd_stats('tualmode,avg')
+        assert app.stats_custom == ['Mode', 'Avg']
+
+    def test_a_reading_is_fine(self, wired):
+        app, m = wired
+        assert app._probe_severity(m, 'tualmode') == 0
+
+    def test_a_failure_is_red_and_nothing_yet_is_dim(self, wired, pb):
+        app, m = wired
+        m.probes['tualmode'].state = 'err'
+        assert app._probe_severity(m, 'tualmode') == 4
+        m.probes['tualmode'] = pb.ProbeSeries(1, text=True)
+        assert app._probe_severity(m, 'tualmode') == 1
+
+    def test_a_hosts_rule_never_compares_a_word_with_a_number(self, wired):
+        """'--hosts' rules are accepted in any order, so one can name a text
+        probe; comparing 'ANTIJAM' >= 3 would take the frame down."""
+        app, m = wired
+        app._cmd_probe('tualmode --hosts * --warn 3')
+        assert app._probe_severity(m, 'tualmode') == 0
+        assert app._probe_cell(m, app.probe_defs['tualmode']) == 'ANTIJAM'
+
+    def test_the_browser_colours_it_as_the_terminal_does(self, wired, pb):
+        app, m = wired
+        assert app._stat_class(m, 'Mode') == 'ok'
+        m.probes['tualmode'].state = 'err'
+        assert app._stat_class(m, 'Mode') == 'error'
+        m.probes['tualmode'] = pb.ProbeSeries(1, text=True)
+        assert app._stat_class(m, 'Mode') == 'stale'
+
+    def test_overlay_has_one_line_per_text_probe(self, wired):
+        app, m = wired
+        lines = app._probe_overlay_lines(m, 62)
+        mode = [l for l in lines if 'Mode' in l]
+        assert len(mode) == 1
+        assert 'ANTIJAM' in mode[0] and 'ago' in mode[0]
+        text = '\n'.join(lines)
+        assert 'Probe: tualmode' not in text, 'no number block for a word'
+
+    def test_overlay_still_has_number_blocks(self, wired, pb):
+        app, m = wired
+        m.probes['temp'] = s = pb.ProbeSeries(10)
+        s.add(40.0, time.time())
+        assert 'Probe: temp (°C)' in '\n'.join(app._probe_overlay_lines(m, 62))
+
+    def test_overlay_shows_a_failure(self, wired):
+        app, m = wired
+        m.probes['tualmode'].state = 'err'
+        line = [l for l in app._probe_overlay_lines(m, 62) if 'Mode' in l][0]
+        assert 'err' in line
+
+    def test_overlay_explains_giving_up(self, wired):
+        app, m = wired
+        m.probes['tualmode'].state = 'gave-up'
+        assert 'polling stopped' in '\n'.join(app._probe_overlay_lines(m, 62))
+
+    def test_unread_text_probe_has_no_line(self, app, pb):
+        app._cmd_probe('tualmode --text')
+        assert app._probe_overlay_lines(pb.PingMonitor('x'), 62) == []
+
+    def test_a_number_probe_holding_text_does_not_raise(self, wired, pb):
+        """The window between a redeclaration and the reader's next line."""
+        app, m = wired
+        m.probes['temp'] = s = pb.ProbeSeries(1, text=True)
+        s.add('ON', time.time())
+        app._probe_overlay_lines(m, 62)
+        assert app._probe_cell(m, app.probe_defs['temp']) == 'ON'
+        app._probe_severity(m, 'temp')
+
+    def test_ping_view_refuses_a_text_probe(self, wired):
+        app, _ = wired
+        before = app._history_mode_name()
+        app._cmd_history('tualmode')
+        assert 'tualmode' in _last(app)[0]
+        assert app._history_mode_name() == before
+
+    def test_a_strip_probe_turned_text_falls_back(self, wired):
+        """':set ping-view temp', then a reload makes temp a word: the strip
+        has no number left to draw."""
+        app, m = wired
+        app._cmd_history('temp')
+        assert app._history_mode_name() == 'Temp'
+        app._cmd_probe('temp --text')
+        assert app._history_mode_name() != 'Temp'
+
+    def test_strip_helpers_skip_text(self, wired, pb):
+        app, m = wired
+        m.probes['temp'] = s = pb.ProbeSeries(1, text=True)
+        s.add('ON', time.time())
+        probe = app.probe_defs['temp']
+        app._probe_cell_width(probe)
+        assert app._probe_history_string(m, probe, 5).strip() == ''
+
+# ---------------------------------------------------------------------------
 # Kiosk mode
 # ---------------------------------------------------------------------------
 

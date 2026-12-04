@@ -269,6 +269,41 @@ already presents packet, latency and clock data, and a host realistically has
 one or two probes rather than twenty. The sparkline is the reason to open the
 overlay at all — the column already gives the current number.
 
+## Text readings (`--text`)
+
+Some facts a device reports are words, not numbers: a GNSS anti-jam unit's
+mode (`ANTIJAM`), the bands it tracks, a firmware string. The first user was
+evo-prod's kraka GNSS rows, whose overlay should show what a bench script
+prints per unit. Three shapes were weighed:
+
+- **Numbers only**: encode each fact as a number in the script. A constant
+  then fills a six-line block with a flat sparkline, and a mode or a hex word
+  has no honest number at all.
+- **A verbatim block**: the script prints an `#info` section that the overlay
+  shows as it came. That is a second output contract beside `key=value`, and
+  text no `:probe` declared would reach every web reader.
+- **A declared text key**: `:probe <key> --text`, through the reader and the
+  views that already exist.
+
+Chosen: the declared key. The source still prints `key=value`, and only a
+declared key is shown. The reader keeps the stripped text in a series of one
+value, the clock stats' shape, because a fact has no trend. `-` or nothing is a
+failed read, as a non-number is for a number probe. A character that is not
+printable becomes `?`, since the text reaches a curses screen, and it is cut at
+80 characters (`_PROBE_TEXT_MAX`). The column shows the text. Its colour is
+fine, `err`, or nothing read yet: there is no threshold to judge a word by. The
+overlay gives the text probes one block, a line each with the label, the text
+and its age, instead of a block per probe.
+
+Everything that describes a number is refused beside `--text`: `--unit`,
+`--range`, `--warn`, `--crit`, `--combine`, `--hosts`. A group refuses a text member, and
+a member refuses to become text, so the outcome does not depend on which line
+comes first. `:set ping-view` refuses it too, and a strip showing a probe that
+a reload made text falls back to the built-in mode. A series knows its kind.
+When a redeclaration turns a number probe into a text one, or back, the
+readings already held are dropped and the reader starts the series again,
+because a mixed series would hand the overlay's min and average a word.
+
 ## Failure handling
 
 `-` and `err` are display states; what happens *after* a failure is

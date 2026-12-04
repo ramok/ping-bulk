@@ -216,7 +216,7 @@ class TestANegativeReadingKeepsTheGrid:
     @staticmethod
     def _strip(app, probe, values, width):
         class Series:
-            pass
+            text = False          # a number series, as ProbeSeries says
         series = Series()
         series.values = values
         monitor = app.monitors[0]

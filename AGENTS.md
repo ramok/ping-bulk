@@ -115,6 +115,31 @@ The repository is structured to keep the core application as a single deployable
 - Consider adding export functionalities (e.g., CSV/JSON output for metrics) if requested, keeping the single-file constraint in mind.
 
 ## 8. Recent Work
+- **Phase 26 (a reading that is a word)**: `:probe <key> --text` keeps the
+  value as the text the source printed — a GNSS anti-jam unit's mode, its
+  bands, a firmware string — for evo-prod's kraka rows, whose `[Enter]`
+  overlay should show what a bench script prints per unit. Numbers-only
+  encoding (a flat sparkline per constant, no number for `ANTIJAM`) and a
+  verbatim `#info` block (a second output contract; undeclared text on every
+  web reader's screen) were the alternatives (`doc/custom-probes.md`).
+  `ProbeDef.text`, `ProbeSeries.text`: a text series holds one value, and
+  `ProbeReader._series` starts a series afresh when it is missing **or of the
+  other kind**, so a redeclaration never mixes words into a number series
+  (`_cmd_probe` also drops the held readings when the kind changes). The reader
+  strips, maps unprintable characters to `?` and caps at `_PROBE_TEXT_MAX`
+  (`_probe_text_value`); `-`/empty is `err`. Every view branches on what the
+  **series** holds, not only on the def, because readers share the one live
+  `probe_defs` dict and can parse a line under the old kind just before a
+  redeclare: `_probe_value_text`/`_probe_severity` take a `str` first (a word
+  never meets `>=`; `_probe_for` returns a text def untouched, so a `--hosts`
+  rule naming it is inert), the strip helpers skip a text series, and
+  `_history_mode_name` falls back to the built-in mode when the strip's probe
+  became text. The overlay's text probes are one block, `_probe_text_lines`
+  (label, text, age), measured for `ideal_w` because it is not wrapped. Refused
+  beside `--text`: `--unit/--range/--warn/--crit/--combine/--hosts`; a group
+  refuses a text member and a member refuses to become text (both orders);
+  `:set ping-view` refuses it. The web twin needed nothing: `/api/host` ships
+  `_probe_overlay_lines`, rendered with `textContent`.
 - **Phase 25 (generated fleets)**: six asks from a tool that emits the hosts
   file (`evo-prod ping-bulk-gen`). `:source! [--timeout S] <command>` runs a
   command (no shell, no stdin, no tty, 30 s default / 300 s cap, 4 MiB cap) and

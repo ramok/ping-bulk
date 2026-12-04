@@ -1142,9 +1142,11 @@ _HELP_CMDS_HOSTSFILE = [
     "                            --hosts limits which hosts run it (default: all);",
     "                            the login comes from :prog-options ssh, and",
     "                            --disable there means no probe connection either",
-    "  :probe <name> \\[--unit U] \\[--range MIN:MAX] \\[--warn N] \\[--crit N] \\[--on-fail retry|give-up] \\[--label TEXT] \\[--combine A,B,C]",
+    "  :probe <name> \\[--unit U] \\[--range MIN:MAX] \\[--warn N] \\[--crit N] \\[--on-fail retry|give-up] \\[--label TEXT] \\[--combine A,B,C] \\[--text]",
     "                            declare how one key is displayed; undeclared keys ignored",
     "                            --label sets the column header ('gps' heads 'Gps' otherwise);",
+    "                            --text keeps the value as text (a mode, a version):",
+    "                            a column and one \\[Enter] line, no unit/range/thresholds/strip;",
     "                            --combine a,b,c joins several readings in ONE column",
     "                            (':probe gpsall --combine gps,gpsoff,gpssat' -> 0/0/29);",
     "                            declare a probe BEFORE the :set stats that names it",
@@ -1433,10 +1435,13 @@ example.com:443
 # :probe-source --cmd '/usr/local/bin/pb-probe' --interval 60 --hosts '*-nuc,*-jetson'
 # :probe temp --unit °C --range 20:90 --warn 70 --crit 85
 # :probe all  --combine temp,rpm --label 'temp/rpm'   # both in ONE column
+# :probe mode --text --label Mode                     # a word, not a number
 #
 # '--combine' joins several readings into one column ('54.2/1200'), so related
 # numbers cost one header instead of one each.  It takes its worst member's
-# colour; a member with no reading shows '-' in place.
+# colour; a member with no reading shows '-' in place.  '--text' keeps a word
+# (a mode, a version): a column and one [Enter] line, no strip or thresholds;
+# every web viewer sees it too, so print a fact, never a secret.
 #
 # '--hosts' says which hosts can run the command; without it, every host gets a
 # connection, and the ones with no shell (a camera, a switch) each hold a
@@ -2635,6 +2640,28 @@ _PROBE_SCRIPT_MAX = 64 * 1024
 # that happen to abut, and the column width is measured on the joined string.
 _PROBE_GROUP_SEP = '/'
 
+# The longest ':probe --text' reading kept.  A fact is a word or a short list;
+# one runaway line must not widen a column, or the details overlay, past the
+# screen.
+_PROBE_TEXT_MAX = 80
+
+
+def _probe_text_value(raw):
+    """A ':probe --text' reading as it may be shown, or None for no reading.
+
+    The text comes from a device, through a script, onto a curses screen: a
+    character that is not printable (an escape sequence moves the cursor or
+    clears the screen) becomes '?', and the length is capped at
+    _PROBE_TEXT_MAX.  '-' and an empty value are what a source prints for a
+    unit that did not answer, so they are a failed read, as a non-number is
+    for a number probe.
+    """
+    text = raw.strip()
+    if text in ('', '-'):
+        return None
+    text = ''.join(c if c.isprintable() else '?' for c in text)
+    return text[:_PROBE_TEXT_MAX]
+
 
 class ProbeDef:
     """Display metadata for one custom probe value, from ':probe <name> ...'.
@@ -2643,15 +2670,22 @@ class ProbeDef:
     host; this only says how to show it.  ``vmin``/``vmax`` scale the history
     strip, ``warn``/``crit`` colour every view, and ``unit`` labels the column
     and the details overlay.
+
+    ``text`` (':probe --text') keeps the reading as the words the source
+    printed — a firmware's mode, the bands a receiver tracks — rather than a
+    number: a column cell and one overlay line, with nothing to scale, colour
+    by a threshold or draw as a strip, so it takes no unit, range, thresholds
+    or members.
     """
 
     __slots__ = ('name', 'label', 'unit', 'vmin', 'vmax', 'warn', 'crit',
-                 'on_fail', 'members')
+                 'on_fail', 'members', 'text')
 
     def __init__(self, name, unit='', vmin=None, vmax=None,
                  warn=None, crit=None, on_fail='retry', label=None,
-                 members=()):
+                 members=(), text=False):
         self.name = name
+        self.text = bool(text)
         # ':probe --combine a,b,c' — the names whose latest readings this
         # column joins.  Empty for an ordinary probe, which reads one key of
         # its own; a group reads none and has no series.
@@ -2723,7 +2757,10 @@ class ProbeSeries:
     A time series rather than a single cached number, because the history strip
     and the details sparkline both need the past — this is the one place custom
     probes differ in shape from the remote-clock stats, which keep only the
-    latest reading.
+    latest reading.  A ':probe --text' series is the exception: one value,
+    the latest, because a fact has no trend (``text`` says which kind it is,
+    so a redeclaration from one kind to the other is noticed and the series
+    started again rather than mixed).
 
     state:
       'idle'    — nothing read yet
@@ -2732,9 +2769,10 @@ class ProbeSeries:
       'gave-up' — repeated failures, polling stopped ('--on-fail give-up')
     """
 
-    __slots__ = ('values', 'times', 'state', 'fails')
+    __slots__ = ('values', 'times', 'state', 'fails', 'text')
 
-    def __init__(self, maxlen):
+    def __init__(self, maxlen, text=False):
+        self.text = bool(text)
         self.values = deque(maxlen=maxlen)
         self.times = deque(maxlen=maxlen)
         self.state = 'idle'
@@ -3762,7 +3800,8 @@ class ProbeReader(_PipeReaderLoop):
 
     Output contract: one ``key=value`` per line, a lone ``---`` between rounds.
     Keys with no ':probe' declaration are ignored, so a single site-wide script
-    can serve hosts that display different subsets.
+    can serve hosts that display different subsets.  The value is a number,
+    or for a ':probe --text' key the text itself; '-' is no reading either way.
     """
 
     _child_label = 'probe reader'
@@ -3892,20 +3931,37 @@ class ProbeReader(_PipeReaderLoop):
             return False
         key, _, raw = line.partition('=')
         key = key.strip()
-        if key not in self.defs:
+        d = self.defs.get(key)
+        if d is None:
             return True          # a value this host does not display
-        try:
-            value = float(raw.strip())
-        except ValueError:
-            self._mark(key, 'err')
-            return True
+        if d.text:
+            value = _probe_text_value(raw)
+            if value is None:
+                self._mark(key, 'err')
+                return True
+        else:
+            try:
+                value = float(raw.strip())
+            except ValueError:
+                self._mark(key, 'err')
+                return True
         with self.monitor.lock:
-            series = self.monitor.probes.get(key)
-            if series is None:
-                series = ProbeSeries(self.retain)
-                self.monitor.probes[key] = series
-            series.add(value, time.time())
+            self._series(key, d.text).add(value, time.time())
         return True
+
+    def _series(self, name, text):
+        """*name*'s series on this host, made afresh when missing or of the other kind.
+
+        The caller holds the monitor's lock.  A redeclaration can turn a
+        number probe into a ':probe --text' one, or back, while readings are
+        retained, and a series holding both would hand the overlay's min and
+        average a word.  A text series keeps one value: a fact has no trend.
+        """
+        series = self.monitor.probes.get(name)
+        if series is None or series.text != text:
+            series = ProbeSeries(1 if text else self.retain, text=text)
+            self.monitor.probes[name] = series
+        return series
 
     def _handle_stderr_line(self, line):
         line = line.strip()
@@ -3936,13 +3992,10 @@ class ProbeReader(_PipeReaderLoop):
     def _mark(self, name, state):
         """Set a probe's state, applying the '--on-fail give-up' policy."""
         with self.monitor.lock:
-            series = self.monitor.probes.get(name)
-            if series is None:
-                series = ProbeSeries(self.retain)
-                self.monitor.probes[name] = series
+            d = self.defs.get(name)
+            series = self._series(name, d is not None and d.text)
             if state == 'err':
                 series.fails += 1
-                d = self.defs.get(name)
                 if (d is not None and d.on_fail == 'give-up'
                         and series.fails >= _PROBE_GIVE_UP_FAILS):
                     series.state = 'gave-up'
@@ -6526,9 +6579,10 @@ CMD_REGISTRY = [
            'declare the OS a :remote-ping relay runs (default: auto-detect)',
            flags=['--remove', '-r']),
     CmdDef(['probe'],            '_cmd_probe',      None,
-           '<name> [--unit U] [--range MIN:MAX] [--warn N] [--crit N]',
+           '<name> [--unit U] [--range MIN:MAX] [--warn N] [--crit N] | <name> --text',
            'declare how a probe value is displayed',
-           flags=['--unit', '--range', '--warn', '--crit', '--on-fail']),
+           flags=['--unit', '--range', '--warn', '--crit', '--on-fail',
+                  '--text']),
     CmdDef(['probe-source'],     '_cmd_probe_source', None,
            "[--cmd '<command>'] [--interval SEC] [--retain N] | off",
            'command run on each host that prints key=value lines',
@@ -11309,7 +11363,12 @@ class Application:
         [H] keeps cycling them; a probe view is held separately.
         """
         if self._history_probe is not None:
-            return self._history_probe
+            probe = self._probe_def_for_label(self._history_probe)
+            # Redeclared ':probe --text' since it was put in the strip (a
+            # reload): there is no number left to draw, so the built-in mode
+            # the index still holds is shown instead.
+            if probe is None or not probe.text:
+                return self._history_probe
         return HISTORY_MODES[self.history_mode]
 
     def cycle_history_mode(self, direction=1):
@@ -14085,7 +14144,8 @@ class Application:
             for m in self.monitors:
                 with m.lock:
                     series = m.probes.get(probe.name)
-                    vals = [v for v in series.values if v is not None] if series else []
+                    vals = ([v for v in series.values if v is not None]
+                            if series and not series.text else [])
                 if vals:
                     widest = max(widest, max(vals))
                     narrowest = min(narrowest, min(vals))
@@ -14118,7 +14178,9 @@ class Application:
         """
         with monitor.lock:
             series = monitor.probes.get(probe.name)
-            values = list(series.values) if series else []
+            # A ':probe --text' series has no number to draw — only between a
+            # redeclaration and the reader's next line can one be here.
+            values = list(series.values) if series and not series.text else []
         if offset:
             values = values[:-offset] if offset < len(values) else []
         recent = values[-length:]
@@ -14312,15 +14374,18 @@ class Application:
         One block per probe, in the same shape the overlay already uses for
         packet, latency and clock data.  The sparkline is the reason to open the
         overlay at all — the column already shows the current number, so what is
-        added here is trend and spread.
+        added here is trend and spread.  The ':probe --text' readings come
+        first, one line each (see _probe_text_lines).
         """
-        lines = []
+        lines = self._probe_text_lines(monitor)
         for name, probe in self.probe_defs.items():
             if probe.is_group:
                 continue      # no series of its own; its members appear below
             probe = self._probe_for(monitor, probe)
             with monitor.lock:
                 series = monitor.probes.get(name)
+                if series is not None and series.text:
+                    continue      # in the text block above
                 values = list(series.values) if series else []
                 times = list(series.times) if series else []
                 state = series.state if series else 'idle'
@@ -14373,6 +14438,41 @@ class Application:
                     lines.append(f"                 {left}{' ' * gap}{right}")
             lines.append("")
         return lines
+
+    def _probe_text_lines(self, monitor):
+        """The details-overlay block of the ':probe --text' readings on *monitor*.
+
+        One line each — the label, the text, how old it is — under one heading:
+        a fact has no spread or trend to fill a block of its own, and seven of
+        them as number blocks would push the sparklines off the screen.  The
+        labels are padded to the widest so the values line up.  Not wrapped,
+        so _draw_details_overlay widens itself for these lines.
+        """
+        rows = []
+        for name, probe in self.probe_defs.items():
+            if probe.is_group:
+                continue
+            with monitor.lock:
+                series = monitor.probes.get(name)
+                if series is None or not series.text:
+                    continue      # never read here, or a number's block
+                state = series.state
+                value, ts = series.last
+            if state == 'gave-up':
+                shown = "err   (polling stopped after repeated failures)"
+            elif state == 'err':
+                shown = "err"
+            elif value is None:
+                continue          # never read on this host: nothing to say
+            else:
+                shown = f"{value}   ({int(time.time() - ts)}s ago)"
+            rows.append((probe.label, shown))
+        if not rows:
+            return []
+        w = max(len(label) for label, _ in rows) + 1
+        return (["  Text probes:"]
+                + [f"    {label + ':':<{w}}  {shown}" for label, shown in rows]
+                + [""])
 
     def _stat_cell(self, monitor, cname):
         """Formatted cell for any column, built-in or user-defined probe.
@@ -14577,6 +14677,8 @@ class Application:
             return "err"
         if value is None:
             return "-"
+        if isinstance(value, str):
+            return value                   # a ':probe --text' reading
         # Trim a trailing '.0' so whole numbers do not widen the column.
         text = f"{value:.1f}"
         return text[:-2] if text.endswith('.0') else text
@@ -14637,7 +14739,9 @@ class Application:
         callers can compare by identity and the common path allocates nothing.
         """
         rules = self.probe_overrides.get(probe.name)
-        if not rules or probe.is_group:
+        # A text probe has no thresholds for a rule to change: '--hosts' rules
+        # are accepted in any order, so one may name it all the same.
+        if not rules or probe.is_group or probe.text:
             return probe
         warn, crit, hit = probe.warn, probe.crit, False
         for hosts, w, c, _from_file in rules:
@@ -14659,6 +14763,8 @@ class Application:
             return 4
         if value is None:
             return 1                       # nothing read yet
+        if isinstance(value, str):
+            return 0                       # a word: read, never over a threshold
         d = self.probe_defs.get(name)
         if d is not None:
             d = self._probe_for(monitor, d)
@@ -18331,6 +18437,7 @@ class Application:
     def _cmd_probe(self, args=''):
         """:probe <name> [--unit U] [--range MIN:MAX] [--warn N] [--crit N]
                          [--on-fail retry|give-up] [--label TEXT]
+               :probe <name> --text [--on-fail retry|give-up] [--label TEXT]
                :probe <name> --hosts <globs> [--warn N] [--crit N]
 
         Declares how one 'key=value' emitted by :probe-source is displayed.
@@ -18344,6 +18451,10 @@ class Application:
         later one wins per field, so one that sets only '--warn' leaves
         '--crit' as it was.  It may come before or after the probe it adjusts,
         and redeclaring the probe leaves it in place.
+
+        '--text' keeps the value as text (see ProbeDef): a number's flags are
+        refused beside it, and so is a place in a '--combine' group, in either
+        order of declaration.
         """
         if not args:
             if not self.probe_defs:
@@ -18355,7 +18466,8 @@ class Application:
                 th = ''.join([f" warn {d.warn:g}" if d.warn is not None else "",
                               f" crit {d.crit:g}" if d.crit is not None else ""])
                 self.add_event("probe",
-                    f"probe: {d.name}{' ' + d.unit if d.unit else ''}"
+                    f"probe: {d.name}{' text' if d.text else ''}"
+                    f"{' ' + d.unit if d.unit else ''}"
                     f"{rng}{th} on-fail {d.on_fail}")
             for pname, rules in self.probe_overrides.items():
                 for hosts, w, c, _f in rules:
@@ -18386,6 +18498,7 @@ class Application:
         label = None
         members = ()
         hosts = None
+        text = False
         given = set()          # which flags were written, for the --hosts form
         i = 1
         while i < len(tokens):
@@ -18439,6 +18552,10 @@ class Application:
             elif t == '--label' and has_val:
                 label = tokens[i + 1]
                 i += 2
+            elif t == '--text':
+                text = True
+                given.add(t)
+                i += 1
             elif t == '--on-fail' and has_val:
                 val = tokens[i + 1]
                 if val not in ('retry', 'give-up'):
@@ -18478,6 +18595,29 @@ class Application:
                 self.add_event("probe",
                     f"probe: {name} on {','.join(hosts)}:{th}")
             return
+        if text:
+            # A word has nothing to scale, colour by a threshold or draw, and
+            # joined into a group cell it would put free text between the '/'
+            # separators.  Refused rather than ignored, so a line that asks for
+            # a threshold says why it gets none.
+            clash = [f for f, v in (('--unit', unit), ('--range', vmin),
+                                    ('--warn', warn), ('--crit', crit),
+                                    ('--combine', members))
+                     if v not in ('', None, ())]
+            if clash:
+                self.add_event("cmd",
+                    f"probe: {', '.join(clash)} cannot be given with --text — "
+                    f"a text reading has no unit, range, thresholds or members")
+                return
+            # The other order of the check in the '--combine' branch below, so
+            # the outcome does not depend on which line a file puts first.
+            groups = sorted(g.name for g in self.probe_defs.values()
+                            if name in g.members)
+            if groups:
+                self.add_event("cmd",
+                    f"probe: {name!r} is a member of {', '.join(groups)} "
+                    f"(--combine), which joins numbers — it cannot be --text")
+                return
         if members:
             # Every other flag describes a single reading; the members carry
             # their own, and a group has no series for a range to scale.
@@ -18514,6 +18654,15 @@ class Application:
                     f"built-in stat columns — --combine joins ':probe' "
                     f"readings, not built-in stats")
                 return
+            textual = [m for m in members
+                       if m in self.probe_defs and self.probe_defs[m].text]
+            if textual:
+                self.add_event("cmd",
+                    f"probe: --combine member(s) {', '.join(textual)} are "
+                    f"--text, and a combined cell joins numbers with "
+                    f"'{_PROBE_GROUP_SEP}' — show a text reading as a column "
+                    f"of its own")
+                return
             nested = [m for m in members
                       if m in self.probe_defs and self.probe_defs[m].is_group]
             if nested:
@@ -18529,9 +18678,18 @@ class Application:
             # after, is the one that carries the thresholds.
             for m in members:
                 self.probe_defs.setdefault(m, ProbeDef(m))
+        old = self.probe_defs.get(name)
+        if old is not None and old.text != text:
+            # The readings already held are of the other kind; the reader
+            # would start the series again at its next line, and dropping them
+            # now leaves no frame drawing a word as a number in between.
+            for m in self.monitors:
+                with m.lock:
+                    m.probes.pop(name, None)
         self.probe_defs[name] = ProbeDef(name, unit=unit, vmin=vmin, vmax=vmax,
                                          warn=warn, crit=crit, on_fail=on_fail,
-                                         label=label, members=members)
+                                         label=label, members=members,
+                                         text=text)
         if self._monitoring_started:
             self.add_event("probe", f"probe: defined {name}")
 
@@ -19236,6 +19394,13 @@ class Application:
                     f"history: '{args}' combines "
                     f"{', '.join(self.probe_defs[args].members)} — "
                     f"name one of them for the strip",
+                    level=LEVEL_NORMAL)
+                return
+            if self.probe_defs[args].text:
+                self.add_event("cmd",
+                    f"history: '{args}' is a text probe and the strip draws "
+                    f"numbers — show it with :set stats {args}, or [Enter] "
+                    f"on a host",
                     level=LEVEL_NORMAL)
                 return
             # Show a probe's series in the strip instead of ping results.
@@ -20670,8 +20835,9 @@ class Application:
                 f"warn {d.warn:g}" if d.warn is not None else "",
                 f"crit {d.crit:g}" if d.crit is not None else ""])) or "no thresholds"
             unit = f" {d.unit}" if d.unit else ""
+            what = "text" if d.text else f"{rng}   {th}"
             lines.append(f"    {d.name:<12} column [bold:{d.label}]{unit}"
-                         f"   {rng}   {th}"
+                         f"   {what}"
                          + ("   on-fail give-up" if d.on_fail != 'retry' else ""))
             for hosts, w, c, _f in self.probe_overrides.get(d.name, []):
                 oth = ' '.join(filter(None, [
@@ -20688,6 +20854,8 @@ class Application:
                   "    :set ping-view <name>   the strip, newest sample leftmost",
                   "    [Enter] on a host       current value, spread, sparkline",
                   "",
+                  "    A text probe (--text) is a column and one line under",
+                  "    [Enter]: no strip, no thresholds.",
                   "    '-' means nothing read yet, 'err' that the read failed.",
                   "    A probe never changes host status.",
                   ""]
@@ -21197,6 +21365,11 @@ class Application:
         if host_events:
             max_ev_w = max(len(f"    {ev}") for ev in host_events[-50:])
             ideal_w = max(ideal_w, max_ev_w)
+        # A ':probe --text' line is not wrapped either: a band list cut at the
+        # border would read as a shorter list.
+        text_lines = self._probe_text_lines(monitor)
+        if text_lines:
+            ideal_w = max(ideal_w, max(len(l) for l in text_lines) + 2)
 
         # Constrain to terminal width (leave margin of 4, box borders need 2)
         max_allowed_w = max(20, width - 4)
