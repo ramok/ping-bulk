@@ -385,6 +385,12 @@ _WEB_COMMAND_MODES = ('read-only', 'safe')
 # "who may look" x "what a signed-in browser may change".
 _WEB_ANONYMOUS_MODES = ('off', 'read-only')
 
+# ':set web-terminal' — whether a signed-in browser gets a 'terminal' button per
+# host, which opens what the 'c' key runs (ssh to that host) in an X terminal
+# window on this machine's display.  Default 'off': a browser opening windows
+# on the console's display is a decision, not a default.  See §9d.
+_WEB_TERMINAL_MODES = ('off', 'on')
+
 class SetParam:
     """Descriptor for a single ':set' sub-command parameter.
 
@@ -503,6 +509,10 @@ SET_PARAMS = [
     SetParam('web-anonymous', '_cmd_web_anonymous', list(_WEB_ANONYMOUS_MODES),
              'whether a client with no session may read (kiosk: file only)',
              getter=lambda app: app.web_anonymous),
+    SetParam('web-terminal', '_cmd_web_terminal', list(_WEB_TERMINAL_MODES),
+             "a 'terminal' button per host: ssh in a window on this display "
+             '(loopback only; not in kiosk)',
+             getter=lambda app: app.web_terminal),
     SetParam('web-password-file', '_cmd_web_password_file', '<path>|none',
              'file holding the web password (mode 600; plain or pbkdf2)',
              getter=lambda app: app.web_password_file or 'none'),
@@ -1222,6 +1232,9 @@ _HELP_BINDINGS = [
     "                              host and quieten its alarm (kiosk forces read-only)",
     "  :set web-anonymous <mode>   off | read-only — may a client with no session read?",
     "                              off by default; writes always need one (kiosk: file only)",
+    "  :set web-terminal <mode>    off | on — a 'terminal' button per host opens what 'c'",
+    "                              runs, in a window on this machine's display (loopback",
+    "                              listener only; never in kiosk mode)",
     "  :set web-password-file <f>  file with the web password (mode 600); needed off loopback",
     "  :set web-hosts <name>,...   extra 'Host:' names the web interface answers to",
     "  :set web-tls-cert <file>    serve HTTPS (:set web-tls-key too, if separate)",
@@ -7425,6 +7438,31 @@ _WEB_SESSION_MAX = 64               # bound the dict; oldest are dropped first
 _WEB_LOGIN_FAILS = 5                # per client, per window
 _WEB_LOGIN_WINDOW = 60.0
 _WEB_REFUSE_LOG_MAX = 5             # refusal events per client per window
+class _ToBrowserOnly(str):
+    """A refusal whose text names a value only the browser that asked may see.
+
+    *logged* is what the event tail gets instead: the tail is served to
+    anonymous readers (_WEB_ANON_WITHHELD), and a value the 'c' binding
+    expands — a relay, a jump chain — says how to reach the estate, which is
+    why the expanded command is withheld from them in the first place.
+    """
+
+    def __new__(cls, text, logged):
+        refusal = super().__new__(cls, text)
+        refusal.logged = logged
+        return refusal
+
+
+_WEB_TERMINAL_MAX = 6               # terminal windows per session per window
+_WEB_TERMINAL_TOTAL_MAX = 12        # ...and across all sessions: a new login
+                                    # is a new session, so the first is not
+                                    # enough on its own
+_WEB_TERMINAL_WHICH_TTL = 5.0       # s a terminal emulator lookup is reused
+_WEB_TERMINAL_SETTLE = 0.2          # s to see whether the terminal exited at once
+# Headers a reverse proxy adds.  The terminal button refuses a request carrying
+# any of them: the window opens on this machine's display, and a browser that
+# came in through a proxy is not here.  (ssh -L adds none and cannot be told.)
+_WEB_PROXY_HEADERS = ('Forwarded', 'X-Forwarded-For', 'Via')
 _WEB_REFUSE_CMD_CHARS = 200         # of the command text, in the report
 _WEB_PBKDF2_ROUNDS = 200_000
 _WEB_COOKIE = 'pb_session'
@@ -7589,6 +7627,15 @@ class _WebLoginGate:
         with self._lock:
             self._fails.pop(client, None)
 
+    def _prune(self, now):
+        """Drop every key whose hits have all left the window.  Called with the
+        lock held, so a key used once — a session, a client — cannot keep its
+        entry for the life of the process."""
+        stale = [k for k, hits in self._fails.items()
+                 if not hits or now - hits[-1] >= self.window]
+        for key in stale:
+            del self._fails[key]
+
     def count_in_window(self, client):
         """Record a hit for *client* and return how many are in the window.
 
@@ -7602,6 +7649,7 @@ class _WebLoginGate:
         """
         now = time.monotonic()
         with self._lock:
+            self._prune(now)
             recent = [t for t in self._fails.get(client, ()) if now - t < self.window]
             recent.append(now)
             self._fails[client] = recent
@@ -7977,50 +8025,128 @@ class _WebHandler(http.server.BaseHTTPRequestHandler):
             # fold at all, and a viewer with one moved the console's screen by
             # tidying their own.
         }
+        if verb == 'terminal':
+            # Not a command for the queue: it opens a window rather than
+            # changing state, and its refusals must reach this browser.
+            self._open_terminal(uid)
+            return
         if verb not in commands:
             self._send(404, b'no such action\n')
             return
         self._queue(commands[verb], uid)
+
+    def _refused(self, cmd, reason, status=403):
+        """Audit, report and answer one refused write.
+
+        **Audited before the refusal is sent, not after it is skipped.**
+        This used to 403 and return, so a session could walk the entire
+        blocked surface — ':mux sh', ':source /etc/shadow', ':quit' — and
+        leave nothing behind at all: no audit record, and an access line at
+        LEVEL_DEBUG that the default log level hides.  A refusal is exactly
+        the request worth keeping, because a legitimate user does not send
+        one.  Failed *logins* were already recorded here; failed commands
+        were not.
+
+        **Bounded, because the record must not become the flood.**  A refused
+        command is worth an event — but an event per request, at LEVEL_NORMAL,
+        is written to the ':log' file by design (§12), and a session can send
+        them as fast as the socket allows: measured at 1072/s, which wipes the
+        10 000-entry deque in nine seconds and writes some 10 GB a day.  That
+        would destroy the refusal records too.  The command text is capped for
+        the same reason — the body limit is 64 KB, so one request could
+        otherwise write a 60 KB line.  The syslog audit is not throttled: it
+        is the security record, and syslog does its own rate control.
+        """
+        app = self.server.app
+        client = self.client_address[0]
+        shown = cmd[:_WEB_REFUSE_CMD_CHARS]
+        if len(cmd) > _WEB_REFUSE_CMD_CHARS:
+            shown += '…'
+        app._kiosk_audit('web-cmd-refused', shown, principal=client)
+        seen = self.server.refuse_log_gate.count_in_window(client)
+        if seen <= _WEB_REFUSE_LOG_MAX:
+            # The browser gets the whole reason; the tail, which anonymous
+            # readers are served, only what _ToBrowserOnly lets it have.
+            logged = getattr(reason, 'logged', reason)
+            app.add_event('web',
+                          f'web: {client} was refused {shown!r} — {logged}',
+                          level=LEVEL_NORMAL)
+        elif seen == _WEB_REFUSE_LOG_MAX + 1:
+            app.add_event('web',
+                          f'web: {client} is being refused repeatedly — '
+                          f'further refusals not logged this minute',
+                          level=LEVEL_NORMAL)
+        body = Application._web_json({'error': reason})
+        self._send(status, body, 'application/json; charset=utf-8')
+
+    def _proxied(self):
+        """Whether a reverse proxy says it forwarded this request."""
+        return any(self.headers.get(h) for h in _WEB_PROXY_HEADERS)
+
+    def _open_terminal(self, uid):
+        """The 'terminal' verb: refused with its reason, or a window opened.
+
+        Answered here rather than queued (see _web_terminal_launch), so a
+        refusal reaches the browser that asked.  Bounded per session, not per
+        client address — on the loopback listener this verb requires, every
+        client is 127.0.0.1 — and only launch attempts count: each one puts a
+        window on the operator's display, and a session looping on it would
+        bury that display in them.  A refusal opens nothing and is bounded by
+        the refusal log's own gate.
+        """
+        app = self.server.app
+        client = self.client_address[0]
+        entry = app._web_monitor_for_uid(uid)
+        what = f'terminal {entry.host if entry is not None else uid}'
+        refusal = app._web_terminal_refusal(self.server.server_address[0],
+                                            proxied=self._proxied())
+        if refusal is not None:
+            self._refused(what, refusal[1], refusal[0])
+            return
+        try:
+            argv, refusal = app._web_terminal_plan(entry)
+        except IndexError:
+            # The host list changed under the read (an ':edit', a ':reload'):
+            # the binding context indexes it from this thread, as
+            # GET /api/host/<uid> does.  An answer, not a dropped connection.
+            self._refused(what, 'the host list changed while it was read — '
+                                'try again', 503)
+            return
+        if refusal is not None:
+            self._refused(what, refusal[1], refusal[0])
+            return
+        session = self._cookie(_WEB_COOKIE)
+        if self.server.terminal_gate.count_in_window(session) > _WEB_TERMINAL_MAX:
+            self._refused(what, f'too many terminals — at most '
+                                f'{_WEB_TERMINAL_MAX} a minute', 429)
+            return
+        # One display, however many sessions: signing in again makes a new
+        # session, which would otherwise start a new allowance.
+        if (self.server.terminal_gate.count_in_window('*')
+                > _WEB_TERMINAL_TOTAL_MAX):
+            self._refused(what, f'too many terminals on this display — at '
+                                f'most {_WEB_TERMINAL_TOTAL_MAX} a minute', 429)
+            return
+        status, payload = app._web_terminal_launch(argv, entry.host)
+        if status != 200:
+            self._refused(what, payload['error'], status)
+            return
+        # Audited whether or not kiosk mode is on, like every web command,
+        # and named by host and terminal only: the event tail is what an
+        # anonymous reader sees, and the command says how to reach the host.
+        app._kiosk_audit('web-cmd', f"terminal {payload['opened']}",
+                         principal=client)
+        app.add_event('web', f"web: {client} opened {payload['terminal']} "
+                             f"to {payload['opened']}", level=LEVEL_NORMAL)
+        self._send(200, Application._web_json(payload),
+                   'application/json; charset=utf-8')
 
     def _queue(self, cmd, uid):
         app = self.server.app
         client = self.client_address[0]
         allowed, reason = app._web_command_allowed(cmd)
         if not allowed:
-            # **Audited before the refusal is sent, not after it is skipped.**
-            # This used to 403 and return, so a session could walk the entire
-            # blocked surface — ':mux sh', ':source /etc/shadow', ':quit' —
-            # and leave nothing behind at all: no audit record, and an access
-            # line at LEVEL_DEBUG that the default log level hides.  A refusal
-            # is exactly the request worth keeping, because a legitimate user
-            # does not send one.  Failed *logins* were already recorded here;
-            # failed commands were not.
-            # **Bounded, because the record must not become the flood.**
-            # A refused command is worth an event — but an event per request,
-            # at LEVEL_NORMAL, is written to the ':log' file by design (§12),
-            # and a session can send them as fast as the socket allows:
-            # measured at 1072/s, which wipes the 10 000-entry deque in nine
-            # seconds and writes some 10 GB a day.  That would destroy the
-            # refusal records too.  The command text is capped for the same
-            # reason — the body limit is 64 KB, so one request could otherwise
-            # write a 60 KB line.  The syslog audit above is not throttled:
-            # it is the security record, and syslog does its own rate control.
-            shown = cmd[:_WEB_REFUSE_CMD_CHARS]
-            if len(cmd) > _WEB_REFUSE_CMD_CHARS:
-                shown += '…'
-            app._kiosk_audit('web-cmd-refused', shown, principal=client)
-            seen = self.server.refuse_log_gate.count_in_window(client)
-            if seen <= _WEB_REFUSE_LOG_MAX:
-                app.add_event('web',
-                              f'web: {client} was refused {shown!r} — {reason}',
-                              level=LEVEL_NORMAL)
-            elif seen == _WEB_REFUSE_LOG_MAX + 1:
-                app.add_event('web',
-                              f'web: {client} is being refused repeatedly — '
-                              f'further refusals not logged this minute',
-                              level=LEVEL_NORMAL)
-            body = Application._web_json({'error': reason})
-            self._send(403, body, 'application/json; charset=utf-8')
+            self._refused(cmd, reason)
             return
         if not app._web_enqueue(cmd, uid=uid, client=client):
             # Saying '202 queued' and then dropping it is the worst of the
@@ -8180,6 +8306,14 @@ class _WebHandler(http.server.BaseHTTPRequestHandler):
                     state['csrf'] = self.server.csrf_for(
                         self._cookie(_WEB_COOKIE))
                     state['commands'] = app.web_commands
+                    # Whether to draw the per-host terminal button: only to a
+                    # session, like the csrf value, and only when the request
+                    # would pass the checks that do not depend on the host —
+                    # off loopback or without a display it is not drawn rather
+                    # than drawn to fail.
+                    state['terminal'] = app._web_terminal_refusal(
+                        self.server.server_address[0],
+                        proxied=self._proxied()) is None
                 else:
                     # No CSRF value, because there is no session to bind one
                     # to and nothing it could authorise.  'read-only' is what
@@ -8241,6 +8375,9 @@ class _WebServer(http.server.ThreadingHTTPServer):
         # Separate from login_gate: a refused *command* must not consume a
         # login attempt, and a wrong password must not quieten the audit.
         self.refuse_log_gate = _WebLoginGate()
+        # How many terminal windows one session may open a minute, keyed by
+        # session id, and all sessions together, keyed '*' (§9d).
+        self.terminal_gate = _WebLoginGate(limit=_WEB_TERMINAL_MAX)
         self.last_client = None
         self.request_count = 0
         self._active = 0
@@ -8707,6 +8844,13 @@ var passwordEl = document.getElementById('password');
 var loginError = document.getElementById('login-error');
 var csrf = '';
 var canWrite = false;
+// Whether each host row gets a terminal button: ':set web-terminal on', which
+// the state tells a session only.
+var canTerminal = false;
+// A refusal the server gave a click, kept on the summary line for a while:
+// render() rewrites that line on every poll, so a plain assignment was gone
+// 150 ms later, before anyone could read why.
+var notice = null;
 // An anonymous viewer and a signed-in one under ':set web-commands read-only'
 // both get canWrite false, and the way out differs: one signs in, the other
 // cannot fold at all.  Saying which is the whole value of the message.
@@ -9125,6 +9269,11 @@ function span(text, cls) {
   return el;
 }
 
+function refused(text) {
+  notice = { text: 'refused: ' + text, until: Date.now() + 8000 };
+  summary.textContent = notice.text;
+}
+
 function act(uid, verb) {
   // The custom header is what a page on another site cannot send without a
   // preflight this server never answers.
@@ -9132,7 +9281,13 @@ function act(uid, verb) {
     method: 'POST',
     headers: { 'X-PB-Token': csrf }
   }).then(function (r) {
-    if (!r.ok) { summary.textContent = 'refused: HTTP ' + r.status; }
+    if (!r.ok) {
+      // The server says why, and for the terminal button the reason is one
+      // the operator can act on: the setting, the display, kiosk mode.
+      r.json().then(function (j) {
+        refused(j && j.error ? j.error : 'HTTP ' + r.status);
+      }, function () { refused('HTTP ' + r.status); });
+    }
     // Shows the result of the click without waiting out the full interval.
     // If a poll happens to be in flight its completion re-arms at POLL_MS and
     // this is lost, which costs one interval and never an extra chain.
@@ -9180,6 +9335,12 @@ function hostRow(r, cellWidth) {
       : button('pause', 'pause', r.uid, 'pause'));
     acts.appendChild(button(r.no_alarm ? 'alarm' : 'quiet', 'quiet',
                             r.uid, 'no-alarm'));
+    // Opens what 'c' runs for this host in a window on ping-bulk's own
+    // display -- not in this page.  Every host gets one, so the box keeps the
+    // width --acts-w measures from a host row.
+    if (canTerminal) {
+      acts.appendChild(button('terminal', 'term', r.uid, 'terminal'));
+    }
     el.appendChild(acts);
   }
   var stats = document.createElement('span');
@@ -9304,6 +9465,7 @@ function render(state) {
   checkRestarted(state.run);
   csrf = state.csrf || '';
   canWrite = state.commands && state.commands !== 'read-only';
+  canTerminal = !!state.terminal;
   // No CSRF value means no session: this viewer is reading anonymously.
   // ':set web-anonymous read-only' makes that succeed, so the 401 branch that
   // used to be the only way to reach the sign-in form never fires -- a viewer
@@ -9320,6 +9482,11 @@ function render(state) {
   summary.textContent = up + '/' + total + ' up' +
     (state.down.length ? ' \\u2014 ' + state.down.length + ' down' : '') +
     ' \\u2014 ' + new Date(state.time * 1000).toLocaleTimeString();
+  if (notice && Date.now() < notice.until) {
+    summary.textContent += ' \\u2014 ' + notice.text;
+  } else {
+    notice = null;
+  }
 
   // Nothing down hides it regardless; the preference can only hide it further.
   downWrap.hidden = state.down.length === 0 || !panelShown('down');
@@ -9687,6 +9854,9 @@ class Application:
         # console user is the party that mode distrusts, and a reader who
         # never signs in is one more party again.
         self.web_anonymous = 'off'
+        # A browser opening windows on this display is a decision, so off; and
+        # never under kiosk, whose X terminal is refused at the ':' line too.
+        self.web_terminal = 'off'
         # Writes from the server thread land here and are run by the main
         # loop.  Bounded: a client that could enqueue without limit would be
         # able to grow this without limit.
@@ -10106,6 +10276,8 @@ class Application:
             out.append(f":set web-commands {self.web_commands}\n")
         if self.web_anonymous != 'off':
             out.append(f":set web-anonymous {self.web_anonymous}\n")
+        if self.web_terminal != 'off':
+            out.append(f":set web-terminal {self.web_terminal}\n")
         if self.web_hosts:
             out.append(f":set web-hosts {self.web_hosts}\n")
         if self.web_tls_cert:
@@ -14250,6 +14422,83 @@ class Application:
                 else list(relay_prefix) + tokens
         return (tokens, None)
 
+    #: The ':' commands that open a pane or a window rather than act in place.
+    _LAUNCHERS = ('mux', 'tmux', 'screen', 'term', 'terminal', 'xterm')
+
+    def _launcher_tokens(self, parts, entry, relay):
+        """What a launcher command runs: its argv with the split and focus
+        flags dropped, ':prog-options' injected and the relay hop wrapped in.
+
+        *parts* is the command split once (``['mux', 'ssh %r …']``).  None when
+        ':prog-options' disables it.  Shared by the preview and the browser's
+        terminal button, so neither can drift from what the key runs.
+        """
+        tokens = parts[1].split() if len(parts) > 1 else []
+        while tokens and tokens[0].startswith('-'):
+            tokens.pop(0)                  # split-direction and --no-focus flags
+        tokens, _refusal = self._apply_prog_options(tokens, entry, relay)
+        return tokens
+
+    def _connect_tokens(self, monitor):
+        """``(argv, None)`` the 'c' key runs for *monitor*, or ``(None, why)``.
+
+        Resolved and expanded against *monitor*, never the cursor — the same
+        rule as _connect_preview, and for the same reason: a browser names its
+        host, and must not be handed the one a person at the keyboard picked.
+        The first launcher in the binding is the connection.  Refused, with
+        the reason, when there is nothing to run: no binding, an edit-mode one
+        (the key only pre-fills the ':' line), one that opens nothing, or one
+        ':prog-options' disables for this host.
+
+        **And when a value it expands starts with '-'.**  The launcher's
+        argument is split on whitespace before anything quotes it
+        (_launcher_tokens), so a host named '-oProxyCommand=…' would reach ssh
+        as an option rather than a destination.  A typed ':mux' takes that
+        risk with its own text; a click names a host and must not.
+        """
+        ctx = self._binding_context(monitor)
+        binding, _ = self._key_trie.resolve(_parse_key_notation('c'),
+                                            set(ctx.keys()))
+        if binding is None:
+            return None, "nothing is bound to 'c' for this host"
+        if binding.edit_mode:
+            return None, "the 'c' binding only pre-fills the : line; nothing to run"
+        used = set()
+        commands, warning = self._expand_binding_commands(
+            binding.commands, used=used, entry=monitor)
+        if warning:
+            return None, f"'c': {warning}"
+        # Every word a value becomes once the launcher's text is split — not
+        # the value as a whole, which hid 'host -x' — and nothing the code
+        # adds itself ('-J', '-t', the relay hop, ':prog-options'), which
+        # comes from no value.  A value that splits at all is refused too: it
+        # would hand ssh a second word, which it runs as a remote command.
+        for var in sorted(used):
+            value = ctx.get(var)
+            for item in (value if isinstance(value, list) else [value]):
+                if not isinstance(item, str):
+                    continue
+                words = item.split()
+                if len(words) > 1:
+                    return None, _ToBrowserOnly(
+                        f"%{var} is '{item}', which would split into more "
+                        'than one word',
+                        f'%{var} would split into more than one word')
+                if any(w.startswith('-') for w in words):
+                    return None, _ToBrowserOnly(
+                        f"%{var} is '{item}', which ssh would read as an "
+                        'option', f'%{var} would be read as an option')
+        relay = self._relay_prefix_for(used, monitor)
+        for cmd in commands:
+            body = cmd[1:] if cmd.startswith(':') else cmd
+            parts = body.split(None, 1)
+            if parts and parts[0] in self._LAUNCHERS:
+                tokens = self._launcher_tokens(parts, monitor, relay)
+                if not tokens:
+                    return None, "':prog-options' disables 'c' for this host"
+                return tokens, None
+        return None, "the 'c' binding opens nothing"
+
     def _connect_preview(self, monitor):
         """Return what the 'c' key would run for *monitor*, or None if disabled.
 
@@ -14294,14 +14543,10 @@ class Application:
             parts = body.split(None, 1)
             if not parts:
                 continue
-            if parts[0] not in ('mux', 'tmux', 'screen', 'term', 'terminal',
-                                'xterm'):
+            if parts[0] not in self._LAUNCHERS:
                 previews.append(body)      # not a launcher; show it as written
                 continue
-            tokens = parts[1].split() if len(parts) > 1 else []
-            while tokens and tokens[0].startswith('-'):
-                tokens.pop(0)              # split-direction and --no-focus flags
-            tokens, _refusal = self._apply_prog_options(tokens, entry, relay)
+            tokens = self._launcher_tokens(parts, entry, relay)
             if tokens is None:
                 return None                # :prog-options disables it
             rendered = shlex.join(tokens)
@@ -14843,6 +15088,143 @@ class Application:
             return False, f"'{name}' is not in the safe set"
         return True, ''
 
+    def _web_terminal_refusal(self, bind_host, proxied=False):
+        """(status, reason) refusing the browser's terminal button, or None.
+
+        The checks that do not depend on the host, so '/api/state' asks the
+        same question to decide whether to draw the button at all.  Asked on
+        the request thread, before anything is built, so the browser is told
+        why — the other verbs answer 202 and refuse on the console, which is
+        right for a queued command and useless for a window that either opens
+        or does not.
+
+        **The window opens on this machine's display and runs with this
+        machine's ssh agent**, whoever clicked.  A loopback listener and no
+        proxy header are what keep the clicker on this machine, and they are
+        not a proof: a browser that reaches the page through 'ssh -L' adds no
+        header and cannot be told apart, so its click opens the window on the
+        console *here*, not on the machine it is sitting at.  A reverse proxy
+        in front of the loopback bind, as §9d recommends for anything wider,
+        is refused only when it says so by adding 'Forwarded',
+        'X-Forwarded-For' or 'Via' (*proxied*); one that adds none — nginx
+        with a plain 'proxy_pass' — looks like a browser on this machine.
+        """
+        if self.kiosk_mode:
+            return 403, 'no terminal in kiosk mode'
+        if self.web_commands == 'read-only':
+            return 403, 'the web interface is read-only (:set web-commands safe)'
+        if self.web_terminal != 'on':
+            return 403, 'the terminal button is off (:set web-terminal on)'
+        if proxied:
+            return 403, ('proxied request — the window would open on this '
+                         "machine's display, not the browser's")
+        if not _web_is_loopback(bind_host):
+            return 403, ('a terminal opens only for a loopback listener — it '
+                         'would appear on this display, not the browser\'s')
+        if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+            return 503, ('no display to open it on (DISPLAY and '
+                         'WAYLAND_DISPLAY are unset for ping-bulk)')
+        if not self._web_terminal_binary():
+            return 503, self._web_terminal_missing()
+        return None
+
+    def _web_terminal_missing(self):
+        """The reason when no terminal emulator is found — one wording, from
+        the check (cached) and from the launch (asked afresh) alike."""
+        wanted = (self.terminal_emulator if self.terminal_emulator != 'auto'
+                  else ' or '.join(b for b, _ in _XTERM_CANDIDATES))
+        return f'no terminal emulator: {wanted} not found (:set terminal)'
+
+    def _web_terminal_binary(self):
+        """The terminal emulator ':set terminal' resolves to, or None.
+
+        Cached for _WEB_TERMINAL_WHICH_TTL seconds per setting value, because
+        '/api/state' asks on every poll of every browser to decide whether to
+        draw the button, and the answer is a walk of $PATH.  A changed setting
+        is a new key, so ':set terminal' takes effect at once; one installed
+        while ping-bulk runs is seen within the TTL.
+        """
+        now = time.monotonic()
+        cached = getattr(self, '_web_terminal_which', None)
+        if (cached is not None and cached[0] == self.terminal_emulator
+                and now < cached[1]):
+            return cached[2]
+        found = XTermBackend._find_binary(self.terminal_emulator)
+        self._web_terminal_which = (self.terminal_emulator,
+                                    now + _WEB_TERMINAL_WHICH_TTL, found)
+        return found
+
+    def _web_monitor_for_uid(self, uid):
+        """The monitor a request names, or None.  Safe on a reader thread:
+        ``entries`` is copied, because the ':edit' reload replaces it."""
+        return next((e for e in list(self.entries)
+                     if isinstance(e, Monitor)
+                     and getattr(e, 'uid', None) == uid), None)
+
+    def _web_terminal_plan(self, entry):
+        """``(argv, None)`` to open for *entry*, or ``(None, (status, reason))``.
+
+        What 'c' runs for that host (_connect_tokens), in the X terminal.
+        **Never ``_resolve_mux_backend``**: that picks the multiplexer the
+        program runs inside, so under tmux — where a monitor started by
+        another tool usually is — it would split a pane in a session the
+        person at the browser cannot see.  The pane script (_mux_pane_script)
+        echoes the command, hands over the live agent and holds the window
+        open when ssh fails, as 'c' does.  It reads the same state
+        ``GET /api/host/<uid>`` already reads from this thread.
+        """
+        if entry is None:
+            return None, (404, 'no such host')
+        tokens, why = self._connect_tokens(entry)
+        if tokens is None:
+            return None, (409, why)
+        backend = XTermBackend()
+        backend.terminal = self.terminal_emulator
+        argv = backend._build_cmd(['sh', '-c', self._mux_pane_script(tokens)])
+        if not argv:
+            return None, (503, self._web_terminal_missing())
+        return argv, None
+
+    def _web_terminal_launch(self, argv, host):
+        """Start *argv* and say whether a window opened: ``(status, payload)``.
+
+        Not queued for the main loop like the other verbs: it changes nothing
+        in this program's state, and the browser should learn whether a window
+        opened.  Detached (§9a, "Nothing we start may own a terminal"): its own
+        session, no stdio of ours.
+
+        **Started is not opened.**  A terminal emulator with no usable display
+        or a bad option exits at once, so the child is watched for
+        _WEB_TERMINAL_SETTLE seconds and a non-zero exit is the refusal, by
+        its code — never the command, which says how to reach the host.  An
+        exit of 0 still counts: launchers in the gnome-terminal style hand the
+        window to a server and exit 0 straight away.  §9d argues against
+        sleeping in a handler, because it holds one of a bounded number of
+        threads; this wait is bounded twice — 0.2 s, and only for a launch
+        the per-session gate admitted, at most _WEB_TERMINAL_MAX a minute.
+
+        A child still running is handed to a reaper thread, so nothing is left
+        to ``Popen.__del__``.
+        """
+        name = os.path.basename(argv[0])
+        try:
+            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    start_new_session=True)
+        except OSError as exc:
+            return 503, {'error': f'{name}: {exc.strerror or exc}'}
+        deadline = time.monotonic() + _WEB_TERMINAL_SETTLE
+        code = proc.poll()
+        while code is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+            code = proc.poll()
+        if code is None:
+            _spawn(proc.wait, 'web-terminal-reap')
+        elif code != 0:
+            return 503, {'error': f'the terminal exited at once: code {code}'}
+        return 200, {'opened': host, 'terminal': name}
+
     def _cmd_web(self, args=''):
         """:web [start|stop|status] — serve the host list over HTTP.
 
@@ -14903,7 +15285,12 @@ class Application:
         """
         read = ('anyone may read' if self.web_anonymous != 'off'
                 else 'sign-in required')
-        return f'{read}; commands: {self.web_commands}'
+        # The terminal button is a third thing a browser may do, and the
+        # rule above holds for it too: a summary that leaves it out describes
+        # a listener that cannot open windows on this display when it can.
+        terminal = ('; terminal button: on' if self.web_terminal == 'on'
+                    else '')
+        return f'{read}; commands: {self.web_commands}{terminal}'
 
     def _web_announce_link(self, url, token):
         """Show the one-shot sign-in link on the status bar, and nowhere else.
@@ -15123,6 +15510,11 @@ class Application:
                            'every reading cross the network in clear; set '
                            '":set web-tls-cert" or put a reverse proxy '
                            'in front')
+        if self.web_terminal == 'on' and not _web_is_loopback(bound_host):
+            self.add_event('warn',
+                           'warning: web-terminal is on, but the listener is '
+                           'not on loopback — the terminal button is not '
+                           'offered there', level=LEVEL_NORMAL)
         if self.kiosk_mode:
             self._kiosk_audit('web-start', f'{bound_host}:{bound_port}')
 
@@ -15320,6 +15712,49 @@ class Application:
                            'and the event tail are served to anyone the '
                            'allow-list lets through',
                            level=LEVEL_NORMAL)
+
+    def _cmd_web_terminal(self, args=''):
+        """:set web-terminal off|on — a 'terminal' button per host in the browser.
+
+        It opens what the 'c' key runs for that host — ssh, through its relay
+        when it has one, with any ':prog-options' — in an X terminal window on
+        *this* machine's display, with this machine's ssh agent, whoever's
+        browser asked: a browser at the far end of an 'ssh -L' tunnel opens
+        its window on the console here.  It is only offered for a loopback
+        listener and refused for a request a proxy has marked, which is as far
+        as the clicker's whereabouts can be told.  The request checks that,
+        the display and the binary, and answers with the reason; see
+        _web_terminal_refusal.
+
+        Off by default, and refused in kiosk mode outright, file included:
+        that mode refuses the X terminal at the ':' line too (':mux' allows
+        ssh in tmux only), and a write over the network must not be a way
+        around a guard the console has.
+        """
+        if self._handle_param_verb('web-terminal', args):
+            return
+        value = args.strip().lower()
+        if value in ('no', 'none', 'false'):
+            value = 'off'
+        if value in ('yes', 'true'):
+            value = 'on'
+        if value not in _WEB_TERMINAL_MODES:
+            self._refuse('cmd',
+                         f"web-terminal: unknown value '{value}' — "
+                         f"choices: {' '.join(_WEB_TERMINAL_MODES)}")
+            return
+        if value == 'on' and self.kiosk_mode:
+            self._refuse('cmd', 'web-terminal: not allowed in kiosk mode')
+            return
+        self.web_terminal = value
+        if self._monitoring_started:
+            self.add_event('config', f'web-terminal: {value}')
+        if (value == 'on' and self._web_running()
+                and not _web_is_loopback(self._web_server.server_address[0])):
+            self.add_event('warn',
+                           'warning: web-terminal is on, but the listener is '
+                           'not on loopback — the terminal button is not '
+                           'offered there', level=LEVEL_NORMAL)
 
     def _cmd_web_hosts(self, args=''):
         """:set web-hosts <name>[,<name>…] — extra Host: names to answer to.

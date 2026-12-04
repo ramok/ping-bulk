@@ -2141,7 +2141,8 @@ Web interface
     same live state the terminal draws from.  With no argument, report.
 
     Each host row carries **pause/resume** and **quiet/alarm** buttons, and
-    what they do is governed by ``:set web-commands``.
+    what they do is governed by ``:set web-commands``.  With ``:set
+    web-terminal on`` it carries a **terminal** button as well.
 
     Starting it puts a URL with a one-time token in it on the **status bar**::
 
@@ -2376,6 +2377,42 @@ Web interface
     A command from the browser behaves exactly like one typed at the ``:``
     line, including that ``%h``/``%r`` are **not** expanded — those belong to
     key bindings.
+
+``:set web-terminal off | on``
+    Whether a signed-in browser gets a **terminal** button on each host row.
+    Default ``off``.  The button opens what the ``c`` key runs for that host
+    — ``ssh`` to it, through its relay when it has one, with its
+    ``:prog-options`` — in an X terminal window **on this machine's
+    display**, not in the browser.  ``:set terminal`` chooses the program, as
+    it does for ``:term``; unlike ``:term``, it is always a window, because
+    inside tmux a split pane would be in a session nobody at the browser can
+    see.
+
+    **The window opens on this machine's display and runs with this
+    machine's ssh agent**, whoever clicked.  A browser that reaches the page
+    through ``ssh -L`` cannot be told apart from one sitting here, so its
+    click opens the window on the console here, not on the machine it is at.
+
+    Nothing from the request reaches the command but the host it names.  The
+    request is refused, and the browser is told why, when the setting is off,
+    when ``web-commands`` is ``read-only``, in kiosk mode, when a reverse
+    proxy has added ``Forwarded``, ``X-Forwarded-For`` or ``Via`` (one that
+    adds none, such as nginx with a plain ``proxy_pass``, is not detected and
+    looks like a browser here), when the listener is not on loopback, when neither ``DISPLAY``
+    nor ``WAYLAND_DISPLAY`` is set, when no terminal emulator is found, when
+    ``c`` has nothing to run for that host (unbound, pre-fill only, or
+    disabled by ``:prog-options``), when a value ``c`` would pass splits into
+    more than one word or a word starting with ``-`` (ssh would read it as a
+    remote command or an option), or when the terminal exits at
+    once with an error.  The button is drawn only where the request could
+    succeed.  One signed-in browser may open at most six a minute, and all of
+    them together twelve, since signing in again starts a new session;
+    refusals do not count.  Each window is audited and logged by host and terminal,
+    never by the command, since the event tail can be public.
+
+    It needs a session, like every write; ``web-anonymous`` does not reach it.
+    In kiosk mode it is refused outright, from the hosts file too — that mode
+    refuses the X terminal at the ``:`` line as well.
 
 ``:set web-allow <cidr>[,<cidr>…] | any``
     Client addresses permitted to connect.  Checked against the peer address

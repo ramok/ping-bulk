@@ -1054,6 +1054,42 @@ before it is exposed. And a remote command line already exists on this
 machine: it is `ssh`, and it is not maintained inside the process being
 defended.
 
+**The `terminal` verb is the one launcher a browser reaches, and only as a
+verb** (`:set web-terminal on`). `:term` over `/api/cmd` stays refused for the
+reasons above: a command line chooses what runs, and `:source`/`:bind-key`
+launder anything around a list. The verb takes nothing from the request but
+the uid and runs what the `c` key runs for that host — the binding expanded
+against that entry, never the cursor (`_connect_tokens`, on the same
+`_launcher_tokens` as the details overlay's Connect line) — in an X terminal
+window. Always the X
+terminal: `_resolve_mux_backend` picks the multiplexer this process runs in,
+so under tmux it would split a pane in a session nobody at the browser sees.
+Off by default; refused in kiosk mode outright, file included, since that
+mode refuses the X terminal at the `:` line too. **The window opens on this
+machine's display and runs with this machine's ssh agent, whoever clicked.**
+A loopback listener and the absence of a proxy header keep the clicker on
+this machine as far as can be told, and no further. The header check catches
+only a reverse proxy that *adds* `Forwarded`, `X-Forwarded-For` or `Via`;
+nginx with a plain `proxy_pass` adds none and looks like a local browser. And
+`ssh -L` adds no header at all, so a browser at the far end of a tunnel opens
+its window on the console here. That is stated, not blocked.
+It is checked and launched on the request thread rather than queued: it
+changes no state, and a 202 for something then refused on the console would
+be "a refusal nobody can see" again (below). **Started is not opened**: the
+child is watched for 0.2 s and a non-zero exit is the answer (exit 0 still
+counts — gnome-terminal-style launchers hand off and exit at once); a running
+child goes to a reaper thread. That sleep is bounded, against the rule above,
+by the gate: at most `_WEB_TERMINAL_MAX` launches a minute **per session** —
+not per address, which on this listener is always loopback — and
+`_WEB_TERMINAL_TOTAL_MAX` across sessions, since a new login is a new
+session; launches only count, and the gate drops keys whose window has
+passed. A value 'c' expands is refused when it splits into more than one word
+or yields a word starting with `-`, because the launcher's argument is split
+before anything quotes it; the words the code adds (`-J`, `-t`, the relay hop)
+come from no value and pass. Its event names the
+host and the terminal, never the command, because the event tail is what an
+anonymous reader is served.
+
 **A web command behaves exactly like one typed at the `:` line** — including
 that `%h`/`%r` are *not* expanded, because `_handle_cmd_key` calls
 `_dispatch_cmd` directly and only `_execute_binding` expands. That was
