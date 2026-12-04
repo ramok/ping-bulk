@@ -2956,6 +2956,57 @@ class Monitor(ABC):
             out, self._new_stderr = self._new_stderr, []
         return out
 
+    def _note_stderr(self, line, from_child=True):
+        """Record a stderr line for later classification, and surface it once.
+
+        *from_child* False marks a line this program wrote about the child
+        rather than one the child wrote — the tips below.  Those still go to
+        the event log, and are still deduped there, but must not reach
+        `_stderr_lines` or `last_stderr`: those feed `self.error` and the row's
+        reason, and a run whose error reads 'tip: …' is quoting us back at
+        ourselves as though ssh had said it.
+
+        Deliberately does not classify here.  'network is unreachable' is in
+        _FATAL_PING_ERRORS, but ping prints it per probe while continuing to
+        run — treating it as fatal mid-stream would permanently kill a host over
+        a transient route flap, and self.error has no reset path anywhere.
+        """
+        line = line.strip()
+        if not line:
+            return
+        with self.lock:
+            if from_child:
+                self._stderr_lines.append(line)
+                self.last_stderr = (line, time.time())
+            # Capped: this process is expected to run for days, and a message
+            # carrying a varying detail would otherwise grow the set without
+            # bound.  Past the cap we stop reporting new texts rather than stop
+            # monitoring — the first hundred have said enough.
+            fresh = (line not in self._seen_stderr
+                     and len(self._seen_stderr) < self._SEEN_STDERR_MAX)
+            if fresh:
+                self._seen_stderr.add(line)
+                # Queued rather than logged here: a Monitor has no route to the
+                # event log, and the state loop already visits every monitor.
+                self._new_stderr.append(line)
+        if fresh and from_child:
+            # Follow the failure with the likely fix; the tip's constant text
+            # is deduped like any stderr line, so it appears once per host.
+            # First hit only: these are alternatives, not a checklist.
+            low = line.lower()
+            for family, mark, tip in _SSH_FIX_TIPS:
+                if mark not in low:
+                    continue
+                # One answer per family.  ssh states the explanation and the
+                # verdict as separate lines of the SAME failure ('No host key
+                # is known …' then 'Host key verification failed.'), and a tip
+                # on each is two answers to one question.
+                if family not in self._tipped_families:
+                    self._tipped_families.add(family)
+                    self._note_stderr(tip, from_child=False)
+                break
+        return fresh
+
     # ── Probe bookkeeping ─────────────────────────────────────────────────────
     # 'ping -O' prints "no answer yet for icmp_seq=N" when no reply arrived by
     # the time the next request went out, so its deadline is the ping interval
@@ -3565,57 +3616,6 @@ class SubprocessMonitor(_PipeReaderLoop, Monitor):
     def _on_stale_window(self):
         # A window with no output is a probe that never came back.
         self._record_stale_loss(time.time())
-
-    def _note_stderr(self, line, from_child=True):
-        """Record a stderr line for later classification, and surface it once.
-
-        *from_child* False marks a line this program wrote about the child
-        rather than one the child wrote — the tips below.  Those still go to
-        the event log, and are still deduped there, but must not reach
-        `_stderr_lines` or `last_stderr`: those feed `self.error` and the row's
-        reason, and a run whose error reads 'tip: …' is quoting us back at
-        ourselves as though ssh had said it.
-
-        Deliberately does not classify here.  'network is unreachable' is in
-        _FATAL_PING_ERRORS, but ping prints it per probe while continuing to
-        run — treating it as fatal mid-stream would permanently kill a host over
-        a transient route flap, and self.error has no reset path anywhere.
-        """
-        line = line.strip()
-        if not line:
-            return
-        with self.lock:
-            if from_child:
-                self._stderr_lines.append(line)
-                self.last_stderr = (line, time.time())
-            # Capped: this process is expected to run for days, and a message
-            # carrying a varying detail would otherwise grow the set without
-            # bound.  Past the cap we stop reporting new texts rather than stop
-            # monitoring — the first hundred have said enough.
-            fresh = (line not in self._seen_stderr
-                     and len(self._seen_stderr) < self._SEEN_STDERR_MAX)
-            if fresh:
-                self._seen_stderr.add(line)
-                # Queued rather than logged here: a Monitor has no route to the
-                # event log, and the state loop already visits every monitor.
-                self._new_stderr.append(line)
-        if fresh and from_child:
-            # Follow the failure with the likely fix; the tip's constant text
-            # is deduped like any stderr line, so it appears once per host.
-            # First hit only: these are alternatives, not a checklist.
-            low = line.lower()
-            for family, mark, tip in _SSH_FIX_TIPS:
-                if mark not in low:
-                    continue
-                # One answer per family.  ssh states the explanation and the
-                # verdict as separate lines of the SAME failure ('No host key
-                # is known …' then 'Host key verification failed.'), and a tip
-                # on each is two answers to one question.
-                if family not in self._tipped_families:
-                    self._tipped_families.add(family)
-                    self._note_stderr(tip, from_child=False)
-                break
-        return fresh
 
     def ping(self):
         """Run the child process, restarting it with backoff on unexpected exit.
@@ -10477,6 +10477,7 @@ class Application:
         _PB_THREAD_HOOK_PREV = previous
 
         def _hook(args):
+            reported = False
             try:
                 if args.exc_type is not SystemExit:
                     name = getattr(args.thread, 'name', '?')
@@ -10488,8 +10489,16 @@ class Application:
                         level=LEVEL_NORMAL)
                     for tb_line in tb.rstrip().splitlines():
                         self.add_event("error", tb_line, level=LEVEL_DEBUG)
+                reported = True
             except Exception:
                 pass      # a reporting failure must not re-enter the hook
+            # Python's own hook only prints the traceback to stderr: under
+            # curses that lands on top of the screen, line by line, and stays
+            # until a full redraw.  The event log (and the log file) has it
+            # now.  A hook someone else installed — pytest's — still runs, and
+            # so does Python's when the report above failed.
+            if reported and previous is threading.__excepthook__:
+                return
             previous(args)
 
         _PB_THREAD_HOOK = _hook

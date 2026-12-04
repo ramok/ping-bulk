@@ -220,6 +220,39 @@ class TestDyingThreadIsVisible:
         assert tb, _events(app)
         assert tb[0].level == pb.LEVEL_DEBUG
 
+    def test_python_s_own_printer_is_not_chained(self, app, hook_guard, capsys):
+        """Python's default hook prints the traceback to stderr — under curses
+        that is on top of the screen, line by line, until the next full redraw.
+        The event log and the log file already hold it; a hook someone else
+        installed (pytest's) is still called."""
+        threading.excepthook = threading.__excepthook__
+        app._install_thread_excepthook()
+
+        def boom():
+            raise RuntimeError('over the screen')
+        t = threading.Thread(target=boom, name='pb-quiet')
+        t.start()
+        t.join()
+        assert _find(app, 'thread pb-quiet died'), _events(app)
+        assert 'over the screen' not in capsys.readouterr().err
+
+    def test_python_s_printer_still_runs_when_the_report_fails(self, app,
+                                                                hook_guard, capsys):
+        """With no event log to hold it, the traceback must still go somewhere."""
+        threading.excepthook = threading.__excepthook__
+        app._install_thread_excepthook()
+
+        def broken(*_a, **_k):
+            raise OSError('event log unwritable')
+        app.add_event = broken
+
+        def boom():
+            raise RuntimeError('only on stderr')
+        t = threading.Thread(target=boom, name='pb-fallback')
+        t.start()
+        t.join()
+        assert 'only on stderr' in capsys.readouterr().err
+
     @pytest.mark.filterwarnings('ignore::pytest.PytestUnhandledThreadExceptionWarning')
     def test_a_system_exit_is_not_an_error(self, app, hook_guard):
         app._install_thread_excepthook()

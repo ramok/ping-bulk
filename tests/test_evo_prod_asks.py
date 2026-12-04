@@ -175,6 +175,30 @@ class TestProbeSources:
         r._one_round()
         assert r.monitor.probes['t'].state != 'ok'
 
+    def test_local_reader_on_a_port_row_survives_its_stderr(self, pb, tmp_path):
+        """A ``host:port`` row is a PortMonitor, which runs no child of its own.
+
+        The reader reports a probe's stderr, a failed exit and a silent probe
+        through the row's stderr bookkeeping; on a port row that raised, the
+        reader's thread died, and its traceback went over the screen (evo-prod's
+        GNSS rows, a board that did not answer).
+        """
+        app = _make_app(pb, tmp_path, [('host', '10.0.0.1:10003')])
+        m = app.monitors[0]
+        assert isinstance(m, pb.PortMonitor)
+        app._cmd_probe('t --range 0:100')
+        gen = _script(tmp_path, 'p', 'echo "10.0.0.1:10003: timed out" >&2\n'
+                                     'echo t=-\nexit 3\n')
+        r = pb.LocalProbeReader(m, f'{gen} %h', 1, app.probe_defs, 10,
+                                source_name='gnss')
+        r._one_round()
+        said = m.take_new_stderr()
+        assert any('probe gnss:' in t and 'timed out' in t for t in said), said
+        assert any('exited 3' in t for t in said), said
+        assert m.probes['t'].state != 'ok'
+        # The probe's complaint is ours to show, not the row's own error.
+        assert m.last_stderr is None
+
     def test_local_reader_timeout_is_bounded(self, pb, app):
         r = pb.LocalProbeReader(app.monitors[0], '/bin/true', 1000,
                                 app.probe_defs, 10)

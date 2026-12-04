@@ -405,8 +405,10 @@ The repository is structured to keep the core application as a single deployable
   Three fixes, in order of value:
 
   1. `threading.excepthook` reports any thread death into the event log. It
-     chains to the hook that was there (pytest installs one), and a failure
-     *inside the report* is swallowed so it cannot cascade. This also covers a
+     chains to the hook that was there (pytest installs one) — but not to
+     Python's own printer once the report is in the log: under curses that
+     printed the traceback over the screen. A failure *inside the report* is
+     swallowed so it cannot cascade (Python's printer then still runs). This also covers a
      `monitor.ping` thread dying, which silently stopped probing one host
      forever.
   2. `check_state_changes` is split into `_state_pass` / `_monitor_pass` with a
