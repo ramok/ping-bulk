@@ -78,7 +78,8 @@
 #
 # --text keeps a reading that is a word -- a mode, a firmware string -- as the
 # text the command printed: a column and one line under [Enter], with no unit,
-# range, thresholds or strip, and never a --combine member.  '-' is no reading.
+# range, thresholds or strip, and never a --combine member.  '-' is a failed
+# read; an empty value ('mode=') clears it, so the line goes.
 # Whatever it prints is shown to every web viewer: a fact, never a secret.
 #
 # --label sets the column header; without it the name is capitalised, which

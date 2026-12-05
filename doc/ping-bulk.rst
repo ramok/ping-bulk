@@ -905,8 +905,10 @@ Key bindings
     ``--range``, ``--warn``, ``--crit``, ``--combine`` and ``--hosts`` are
     refused beside it, a ``--combine`` group refuses it as a member (whichever line comes
     first), and ``:set ping-view`` refuses it.  Only the latest value is kept.
-    ``-`` or an empty value is a failed read, ``err``, as a non-number is for
-    a number probe; a character that is not printable becomes ``?``, and the
+    ``-`` is a failed read, ``err``, as a non-number is for a number probe;
+    an empty value (``mode=``) clears the reading, so its line goes as if
+    never read — a source that fills fixed slots empties the ones it no longer
+    needs.  A character that is not printable becomes ``?``, and the
     text is cut at 80 characters.  The details overlay widens for the line
     rather than wrapping it.  What the command prints reaches every reader of
     the web view, an anonymous one under ``:set web-anonymous read-only``

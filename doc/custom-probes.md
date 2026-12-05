@@ -287,8 +287,12 @@ prints per unit. Three shapes were weighed:
 
 Chosen: the declared key. The source still prints `key=value`, and only a
 declared key is shown. The reader keeps the stripped text in a series of one
-value, the clock stats' shape, because a fact has no trend. `-` or nothing is a
-failed read, as a non-number is for a number probe. A character that is not
+value, the clock stats' shape, because a fact has no trend. `-` is a failed
+read, as a non-number is for a number probe. An empty value clears the reading
+instead: the line goes, as if never read. A source that fills fixed slots (the
+tasks in error as `bad1`..`bad9`, evo-prod's dune rows) empties the ones it no
+longer needs, so a task that recovered leaves no stale line behind, and an
+error count that shrinks is not drawn as a run of `err`. A character that is not
 printable becomes `?`, since the text reaches a curses screen, and it is cut at
 80 characters (`_PROBE_TEXT_MAX`). The column shows the text. Its colour is
 fine, `err`, or nothing read yet: there is no threshold to judge a word by. The

@@ -626,12 +626,39 @@ class TestTextProbeReader:
         r._handle_stdout_line('tualmode=  L1 L2 L5  ')
         assert m.probes['tualmode'].last[0] == 'L1 L2 L5'
 
-    @pytest.mark.parametrize('raw', ['-', '', '   '])
-    def test_dash_or_nothing_is_a_failed_read(self, pb, raw):
+    def test_dash_is_a_failed_read(self, pb):
         """'-' is what a source prints for a unit that did not answer."""
         m, r = self._reader(pb)
-        r._handle_stdout_line(f'tualmode={raw}')
+        r._handle_stdout_line('tualmode=-')
         assert m.probes['tualmode'].state == 'err'
+
+    @pytest.mark.parametrize('raw', ['', '   '])
+    def test_nothing_clears_the_reading(self, pb, raw):
+        """An empty value says there is nothing to report now -- a fixed slot
+        ('task 3') the source no longer fills: the reading goes, as if never
+        read, and that is no failure."""
+        m, r = self._reader(pb)
+        r._handle_stdout_line('tualmode=ANTIJAM')
+        r._handle_stdout_line(f'tualmode={raw}')
+        s = m.probes['tualmode']
+        assert s.last == (None, None) and s.state == 'idle' and s.text
+
+    def test_nothing_also_clears_a_failure(self, pb):
+        m, r = self._reader(pb)
+        r._handle_stdout_line('tualmode=-')
+        r._handle_stdout_line('tualmode=')
+        s = m.probes['tualmode']
+        assert s.state == 'idle' and s.fails == 0
+
+    def test_nothing_first_makes_no_reading(self, pb):
+        m, r = self._reader(pb)
+        r._handle_stdout_line('tualmode=')
+        assert m.probes['tualmode'].last == (None, None)
+
+    def test_nothing_on_a_number_probe_is_still_a_failure(self, pb):
+        m, r = self._reader(pb)
+        r._handle_stdout_line('temp=')
+        assert m.probes['temp'].state == 'err'
 
     def test_control_characters_never_reach_the_screen(self, pb):
         m, r = self._reader(pb)
@@ -753,6 +780,16 @@ class TestTextProbeViews:
         app, m = wired
         m.probes['tualmode'].state = 'gave-up'
         assert 'polling stopped' in '\n'.join(app._probe_overlay_lines(m, 62))
+
+    def test_a_cleared_reading_leaves_no_line(self, wired, pb):
+        """What a source emptied is shown as never read: no overlay line, the
+        cell dim -- not a stale text with a growing age, not 'err'."""
+        app, m = wired
+        r = pb.ProbeReader(m, 'c', 1, app.probe_defs, retain=10)
+        r._handle_stdout_line('tualmode=')
+        assert not [l for l in app._probe_overlay_lines(m, 62) if 'Mode' in l]
+        assert app._probe_severity(m, 'tualmode') == 1
+        assert app._stat_class(m, 'Mode') == 'stale'
 
     def test_unread_text_probe_has_no_line(self, app, pb):
         app._cmd_probe('tualmode --text')

@@ -115,6 +115,17 @@ The repository is structured to keep the core application as a single deployable
 - Consider adding export functionalities (e.g., CSV/JSON output for metrics) if requested, keeping the single-file constraint in mind.
 
 ## 8. Recent Work
+- **Phase 27 (an empty text reading clears it)**: for evo-prod's dune rows,
+  whose `[Enter]` overlay lists the tasks in error one per fixed key
+  (`dunebad1`..`dunebad9`). A key a round leaves out keeps its last text with
+  a growing age, and `-`/empty was `err`, so a shrinking list either lingered
+  or turned into a run of `err` lines. Now, for a `--text` key only, an empty
+  value (`key=` or blanks) is "nothing to report now": `ProbeReader` calls
+  `ProbeSeries.clear()` (no values, `idle`, fails 0), so the overlay drops the
+  line (`_probe_text_lines` skips a series with no value) and the cell is dim,
+  as never read. Being no failure, it also resets `fails`, so a `--on-fail
+  give-up` count starts again. `-` stays a failed read; a number probe's empty
+  value stays a failure.
 - **Phase 26 (a reading that is a word)**: `:probe <key> --text` keeps the
   value as the text the source printed — a GNSS anti-jam unit's mode, its
   bands, a firmware string — for evo-prod's kraka rows, whose `[Enter]`
@@ -127,7 +138,7 @@ The repository is structured to keep the core application as a single deployable
   other kind**, so a redeclaration never mixes words into a number series
   (`_cmd_probe` also drops the held readings when the kind changes). The reader
   strips, maps unprintable characters to `?` and caps at `_PROBE_TEXT_MAX`
-  (`_probe_text_value`); `-`/empty is `err`. Every view branches on what the
+  (`_probe_text_value`); `-` is `err` (an empty value clears, Phase 27). Every view branches on what the
   **series** holds, not only on the def, because readers share the one live
   `probe_defs` dict and can parse a line under the old kind just before a
   redeclare: `_probe_value_text`/`_probe_severity` take a `str` first (a word

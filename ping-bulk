@@ -1147,6 +1147,7 @@ _HELP_CMDS_HOSTSFILE = [
     "                            --label sets the column header ('gps' heads 'Gps' otherwise);",
     "                            --text keeps the value as text (a mode, a version):",
     "                            a column and one \\[Enter] line, no unit/range/thresholds/strip;",
+    "                            an empty value (mode=) clears it, '-' is a failed read;",
     "                            --combine a,b,c joins several readings in ONE column",
     "                            (':probe gpsall --combine gps,gpsoff,gpssat' -> 0/0/29);",
     "                            declare a probe BEFORE the :set stats that names it",
@@ -1441,7 +1442,8 @@ example.com:443
 # numbers cost one header instead of one each.  It takes its worst member's
 # colour; a member with no reading shows '-' in place.  '--text' keeps a word
 # (a mode, a version): a column and one [Enter] line, no strip or thresholds;
-# every web viewer sees it too, so print a fact, never a secret.
+# an empty value ('mode=') clears it.  Every web viewer sees it too, so print
+# a fact, never a secret.
 #
 # '--hosts' says which hosts can run the command; without it, every host gets a
 # connection, and the ones with no shell (a camera, a switch) each hold a
@@ -2652,9 +2654,10 @@ def _probe_text_value(raw):
     The text comes from a device, through a script, onto a curses screen: a
     character that is not printable (an escape sequence moves the cursor or
     clears the screen) becomes '?', and the length is capped at
-    _PROBE_TEXT_MAX.  '-' and an empty value are what a source prints for a
-    unit that did not answer, so they are a failed read, as a non-number is
-    for a number probe.
+    _PROBE_TEXT_MAX.  '-' is what a source prints for a unit that did not
+    answer, so it is a failed read, as a non-number is for a number probe.
+    (An empty value never gets here: the reader takes it as "nothing to
+    report now" and clears the reading.)
     """
     text = raw.strip()
     if text in ('', '-'):
@@ -2782,6 +2785,13 @@ class ProbeSeries:
         self.values.append(value)
         self.times.append(ts)
         self.state = 'ok'
+        self.fails = 0
+
+    def clear(self):
+        """Back to nothing read: a ':probe --text' source printed an empty value."""
+        self.values.clear()
+        self.times.clear()
+        self.state = 'idle'
         self.fails = 0
 
     @property
@@ -3802,6 +3812,7 @@ class ProbeReader(_PipeReaderLoop):
     Keys with no ':probe' declaration are ignored, so a single site-wide script
     can serve hosts that display different subsets.  The value is a number,
     or for a ':probe --text' key the text itself; '-' is no reading either way.
+    An empty value clears a text key's reading (nothing to report now).
     """
 
     _child_label = 'probe reader'
@@ -3935,6 +3946,13 @@ class ProbeReader(_PipeReaderLoop):
         if d is None:
             return True          # a value this host does not display
         if d.text:
+            if not raw.strip():
+                # Nothing to report now -- a fixed slot ('task 3') the source
+                # no longer fills: the reading goes, as if never read, so no
+                # stale text lingers with a growing age.  '-' stays a failure.
+                with self.monitor.lock:
+                    self._series(key, True).clear()
+                return True
             value = _probe_text_value(raw)
             if value is None:
                 self._mark(key, 'err')
