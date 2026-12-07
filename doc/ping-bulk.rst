@@ -691,6 +691,17 @@ Key bindings
         main key trie (supports multi-key sequences and context flags).
         When only overlay modes are listed, context flags are ignored.
 
+        A ``details`` binding acts on the overlay's host: its ``%h``, ``%i``
+        … are that host's, a ``:mux`` in it gets that host's
+        ``:prog-options`` and relay, as a main-view binding does for the
+        highlighted host, and its ``--hint`` (else ``[key] --desc``) is named
+        in the overlay's footer.  A literal ``%`` there is ``%%``; a variable
+        the host lacks runs nothing (a warning in the event log).  When the
+        binding leaves a prompt or a pre-filled command line, the overlay
+        closes so it can be answered::
+
+            :bind-key --mode details --hint "[t]race" t :mux mtr %r
+
         Example — close the help overlay with ``h``::
 
             :bind-key --mode help h :close

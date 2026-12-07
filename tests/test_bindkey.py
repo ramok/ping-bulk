@@ -2025,3 +2025,99 @@ class TestEditModeConnect:
         """Kept out of the defaults because a terminal cannot send it."""
         with pytest.raises(ValueError):
             pb._parse_key_notation('<C-S-c>')
+
+
+# ===========================================================================
+# A --mode details binding acts on the overlay's host (Phase 28)
+# ===========================================================================
+
+class TestDetailsModeActsOnItsHost:
+    """%h, %i … in a --mode details binding are the overlay's host, as a
+    normal-mode binding's are the highlighted one's; the overlay's footer names
+    the user's own overlay keys."""
+
+    @staticmethod
+    def _open_details(app, pb):
+        app.highlighted_index = next(
+            i for i, e in enumerate(app.entries) if isinstance(e, pb.Monitor))
+        app._cmd_details()
+        assert app.details_open
+
+    @staticmethod
+    def _press(app, key):
+        sent = []
+        with patch.object(app, '_dispatch_cmd', side_effect=sent.append):
+            handled = app._dispatch_mode_key('details', ord(key))
+        return handled, sent
+
+    def test_percent_h_is_the_overlays_host(self, app, pb):
+        app._cmd_bindkey('--mode details x :let picked %h')
+        self._open_details(app, pb)
+        assert self._press(app, 'x') == (True, [':let picked 127.0.0.1'])
+
+    def test_the_overlays_host_not_the_cursor(self, app, pb):
+        """The overlay names its host; a cursor moved meanwhile (a browser's
+        :select) must not redirect the key."""
+        app._cmd_bindkey('--mode details x :let picked %h')
+        self._open_details(app, pb)
+        app.highlighted_index = None
+        assert self._press(app, 'x') == (True, [':let picked 127.0.0.1'])
+
+    def test_a_built_in_overlay_key_is_unchanged(self, app, pb):
+        self._open_details(app, pb)
+        assert self._press(app, 'q') == (True, [':close'])
+
+    def test_an_unbound_key_is_still_unbound(self, app, pb):
+        self._open_details(app, pb)
+        assert self._press(app, 'x') == (False, [])
+
+    def test_the_footer_names_the_users_overlay_keys(self, app, pb):
+        app._cmd_bindkey('--mode details --hint "[d]une" d :close')
+        app._cmd_bindkey('--mode details --desc "trace it" t :close')
+        app._cmd_bindkey('--mode details u :close')      # nothing to name it by
+        app._cmd_bindkey('--hint "[z]ap" z :close')       # normal mode, not the overlay's
+        assert app._details_key_hints() == ['[d]une', '[t] trace it']
+
+    def test_a_missing_variable_runs_nothing_and_says_so(self, app, pb):
+        app._cmd_bindkey('--mode details x :let port %p')   # a ping row has no port
+        self._open_details(app, pb)
+        assert self._press(app, 'x') == (True, [])
+        assert app.details_open
+        assert any(e.category == 'bind-key' for e in app.events)
+
+    def test_a_mux_sees_the_overlays_host_and_only_while_it_runs(self, app, pb):
+        """_cmd_mux reads _mux_entry for :prog-options; a typed :mux after it must
+        not inherit it."""
+        app._cmd_bindkey('--mode details x :mux true %h')
+        self._open_details(app, pb)
+        host = app.details_monitor
+        app.highlighted_index = None
+        seen = []
+        with patch.object(app, '_dispatch_cmd',
+                          side_effect=lambda c: seen.append((c, app._mux_entry))):
+            app._dispatch_mode_key('details', ord('x'))
+        assert seen == [(':mux true 127.0.0.1', host)]
+        assert app._mux_entry is None
+
+    def test_a_prompt_closes_the_overlay_so_it_can_be_answered(self, app, pb):
+        """:mux outside a multiplexer asks to relaunch in one; behind the overlay
+        that question took no keys."""
+        app._cmd_bindkey('--mode details x :mux true %h')
+        self._open_details(app, pb)
+
+        def asks(cmd):
+            app.prompt = {'type': 'mux_relaunch', 'tokens': [], 'chars': []}
+        with patch.object(app, '_dispatch_cmd', side_effect=asks):
+            assert app._dispatch_mode_key('details', ord('x'))
+        assert not app.details_open and app.prompt is not None
+
+    def test_an_edit_mode_key_prefills_for_the_overlays_host(self, app, pb):
+        app._cmd_bindkey('--mode details x :mux true %h...')
+        self._open_details(app, pb)
+        assert app._dispatch_mode_key('details', ord('x'))
+        assert not app.details_open
+        assert ''.join(app.cmd['chars']).endswith('true 127.0.0.1')
+
+    def test_a_help_and_details_key_is_named_once(self, app, pb):
+        app._cmd_bindkey('--mode help,details --hint "[y]es" y :close')
+        assert app._details_key_hints() == ['[y]es']

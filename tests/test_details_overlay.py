@@ -347,3 +347,26 @@ class TestDetailsConnectLine:
             assert 'Connect: ssh 127.0.0.1' in screen
         finally:
             sess.kill()
+
+
+class TestDetailsUserKeys:
+    """A user's --mode details key, drawn through the real overlay (Phase 28)."""
+
+    def test_named_in_the_footer_and_acting_on_the_overlays_host(
+            self, app_path, tmp_path, check_integration_deps):
+        """Before Phase 28 the key ran with '%h' unexpanded (the filter banner
+        read '%h') and the footer did not name it."""
+        sess = TestDetailsConnectLine._app(
+            None, app_path, tmp_path,
+            ':bind-key --mode details --hint "[x]filter" x :close \\; :filter %h\n'
+            '127.0.0.1\n', 'pytest-details-userkey')
+        try:
+            _open_details(sess)
+            sess.wait_for(DETAILS_MARKER)
+            assert '[x]filter' in sess.capture_pane()
+            sess.send_keys('x')
+            sess.wait_for_absence(DETAILS_MARKER)
+            sess.wait_for('FILTER  127.0.0.1')
+            assert 'FILTER  %h' not in sess.capture_pane()
+        finally:
+            sess.kill()

@@ -506,6 +506,10 @@ ${gw3}$domain   # ${gw3} same as $gw3; braces just for clarity
 # Overlay-mode bindings -- bind q to close in both help and details overlay:
 # :bind-key --mode help,details q :close
 #
+# A details-overlay key acts on the overlay's host (%h, %i, %r are its), and
+# its --hint is named in the overlay's footer:
+# :bind-key --mode details --hint "[t]race" t :mux mtr %r
+#
 # Or bind q to quit from any context (main view + all overlays):
 # :bind-key --mode normal,help,details,command q :quit
 

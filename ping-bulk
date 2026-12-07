@@ -605,7 +605,7 @@ class _Binding:
         self.context = context  # frozenset of required vars or None
         self.mode = mode        # UI mode: 'normal', 'help', 'details', 'command'
         self.desc = desc        # description shown in help overlay
-        self.hint = hint        # short label shown in menu bar
+        self.hint = hint        # short label shown in menu bar (details: overlay footer)
 
     def __repr__(self):
         edit = 'edit' if self.edit_mode else 'exec'
@@ -1248,6 +1248,8 @@ _HELP_BINDINGS = [
     "  %H = section hosts  %p = port  %s = section  %% = literal %",
     "  %{H:,} = custom separator for multi-value variables",
     "  \\\\; separates multiple commands: :bind-key x :set stats down \\\\; :set dns hostname",
+    "  --mode details: the key acts on the overlay's host (%h, %i … are its);",
+    "                  its --hint is named in the overlay's footer",
 ]
 
 
@@ -1501,6 +1503,9 @@ example.com:443
 
 # Multi-mode: same key active in both help and details overlays
 # :bind-key --mode help,details r :close
+
+# Details overlay: the key acts on the overlay's host, its hint in the footer
+# :bind-key --mode details --hint "[t]race" t :mux mtr %r
 
 # ── Filter mode ─────────────────────────────────────────────────────────────
 # [f]  open filter prompt — type a regex to show only matching hosts.
@@ -9904,6 +9909,7 @@ class Application:
         self.probe_interval = 60.0     # seconds between readings
         self.probe_retain = 1440       # samples kept per probe per host
         self._mux_from_binding = False  # True while executing commands from a key binding
+        self._mux_entry = None          # ...and the host it acts on, when not the cursor's
         self.mux_split = 'v'           # default mux split direction: v=below, h=right, window
         self.terminal_emulator = 'auto'  # X terminal emulator name ('auto' or binary)
         self.kiosk_mode = kiosk_mode   # set by --kiosk flag
@@ -12171,16 +12177,18 @@ class Application:
         _mb('details', 'h',       ':scroll-overlay-h left',   desc='scroll left')
         _mb('details', 'l',       ':scroll-overlay-h right',  desc='scroll right')
 
-    def _execute_binding(self, binding):
+    def _execute_binding(self, binding, entry=None):
         """Execute a _Binding (one or more commands, or fill command line).
 
         Variable tokens (%h, %i, %r, %d, %H, %p, %j, %s, %%, %{X:sep}) are
-        expanded from the currently highlighted entry.  If a required variable
-        is unavailable the keypress is silently ignored and a warning logged.
+        expanded from the currently highlighted entry, or from *entry* (the
+        details overlay's host).  If a required variable is unavailable the
+        keypress is silently ignored and a warning logged.
         """
         used_vars = set()
         commands, warning = self._expand_binding_commands(binding.commands,
-                                                          used=used_vars)
+                                                          used=used_vars,
+                                                          entry=entry)
         if warning:
             self.add_event("bind-key", warning)
             return
@@ -12190,10 +12198,11 @@ class Application:
             # edit-mode binding and its exec counterpart agree: :prog-options
             # are injected by :mux at execution time, and text that is only
             # pre-filled would otherwise arrive without them.
-            entry = (self.entries[self.highlighted_index]
-                     if self.highlighted_index is not None
-                     and 0 <= self.highlighted_index < len(self.entries)
-                     else None)
+            if entry is None:
+                entry = (self.entries[self.highlighted_index]
+                         if self.highlighted_index is not None
+                         and 0 <= self.highlighted_index < len(self.entries)
+                         else None)
             cmd_text = self._preview_commands(
                 commands, used_vars, entry, sep=' \\; ', keep_launcher=True)
             if cmd_text is None:
@@ -12209,13 +12218,15 @@ class Application:
             }
         else:
             self._mux_from_binding = True
-            self._mux_relay_prefix = self._relay_prefix_for(used_vars)
+            self._mux_relay_prefix = self._relay_prefix_for(used_vars, entry=entry)
+            self._mux_entry = entry
             try:
                 for cmd in commands:
                     self._dispatch_cmd(cmd)
             finally:
                 self._mux_from_binding = False
                 self._mux_relay_prefix = None
+                self._mux_entry = None
 
     def _relay_prefix_for(self, used_vars, entry=None):
         """Return ['ssh', '-t', ...relay] to run a command where the host lives.
@@ -12271,10 +12282,31 @@ class Application:
         Looks up *key* in the trie for *mode* and executes the binding's
         commands via _dispatch_cmd.  Returns True if a binding was found and
         executed, False otherwise.
+
+        **A details binding acts on the overlay's host.**  Its ``%h``, ``%i`` …
+        are that host's, and a ``:mux`` in it gets the host's ``:prog-options``
+        and relay, exactly as a normal-mode binding does for the highlighted
+        host (_execute_binding).  Before, the commands went out as typed, so a
+        key bound with ``--mode details`` could not name the host it was
+        pressed over.  The overlay's host, not the cursor: the overlay names
+        it, and a browser's ``:select`` may move the cursor meanwhile.  A
+        variable the host lacks is the normal-mode rule's warning and nothing
+        runs; a literal ``%`` is ``%%``.
+
+        **The overlay closes when the binding leaves something to answer** — a
+        pre-filled command line (edit mode), or a prompt (``:mux`` outside a
+        multiplexer asks to relaunch inside one): the run loop gives the
+        overlay every key while it is open, so either would wait unanswerable
+        behind it.  Nothing else closes it.
         """
         binding, _ = self._key_trie.resolve([key], set(), mode=mode)
         if binding is None:
             return False
+        if mode == 'details' and self.details_monitor is not None:
+            self._execute_binding(binding, entry=self.details_monitor)
+            if self.cmd is not None or self.prompt is not None:
+                self._cmd_close()
+            return True
         for cmd in binding.commands:
             self._dispatch_cmd(cmd)
         return True
@@ -12475,7 +12507,8 @@ class Application:
                         --mode help,details,settings
                         --mode normal,help,details
         --desc TEXT:  description shown in help overlay custom-bindings section
-        --hint TEXT:  short label shown in the menu bar (e.g. "[t]ool")
+        --hint TEXT:  short label shown in the menu bar (e.g. "[t]ool"); for a
+                      --mode details binding, in the details overlay's footer
         --if-cmd PRG: only bind if PRG is found in PATH (shutil.which)
         --if-sh "CMD": only bind if CMD exits 0 (blocked in kiosk mode)
         Context flags (--%h/--%s/--%p/--%r/--%d/--%j/--%J) restrict to context
@@ -17644,10 +17677,12 @@ class Application:
             }
             return
         elif self._mux_from_binding:
-            entry = (self.entries[self.highlighted_index]
-                     if self.highlighted_index is not None
-                     and 0 <= self.highlighted_index < len(self.entries)
-                     else None)
+            entry = getattr(self, '_mux_entry', None)
+            if entry is None:
+                entry = (self.entries[self.highlighted_index]
+                         if self.highlighted_index is not None
+                         and 0 <= self.highlighted_index < len(self.entries)
+                         else None)
             tokens, refusal = self._apply_prog_options(
                 tokens, entry, getattr(self, '_mux_relay_prefix', None))
             if tokens is None:
@@ -21522,14 +21557,32 @@ class Application:
                         lines.append(f"    {e_line}")
             lines.append("")
 
-        if not conn_disabled:
-            lines.append("  [c] SSH connect")
+        keys = ([] if conn_disabled else ["[c] SSH connect"]) + self._details_key_hints()
+        if keys:
+            lines.append("  " + "  ".join(keys))
         lines.append("  [Enter/q/Esc] Close  [↑/↓/PgUp/PgDn] Scroll  [←/→/h/l] H-Scroll")
 
         self.details_scroll, self.details_h_scroll = self._draw_overlay_box(
             stdscr, height, width, lines, self.details_scroll, inner_w,
             h_scroll=self.details_h_scroll,
         )
+
+    def _details_key_hints(self):
+        """The user's own ``--mode details`` keys, for the overlay's footer:
+        each binding's ``--hint`` (``[d]une``), else ``[<key>] <desc>``; one
+        with neither is left out.  Defaults are not listed: the footer's
+        fixed line names them.  Without this a key bound for the overlay was
+        undiscoverable there — the bottom bar, where hints go, is covered."""
+        out = []
+        for _keys, b in self._key_trie:
+            if b.origin != 'user' or 'details' not in [
+                    m.strip() for m in b.mode.split(',')]:
+                continue
+            if b.hint:
+                out.append(b.hint)
+            elif b.desc:
+                out.append(f"[{b.key_notation}] {b.desc}")
+        return out
 
     def _register_shift_tab_seqs(self):
         """Register Shift+Tab escape sequences as KEY_BTAB with ncurses.
@@ -21843,7 +21896,8 @@ class Application:
                     # Trie first (see the help branch above).
                     if not self._dispatch_mode_key('details', key):
                         self._dispatch_overlay_nav_key(key)
-                    if was_open and not self.details_open and key == ord('c'):
+                    if (was_open and not self.details_open and key == ord('c')
+                            and self.cmd is None and self.prompt is None):
                         pass  # fall through to normal trie dispatch
                     else:
                         continue

@@ -115,6 +115,26 @@ The repository is structured to keep the core application as a single deployable
 - Consider adding export functionalities (e.g., CSV/JSON output for metrics) if requested, keeping the single-file constraint in mind.
 
 ## 8. Recent Work
+- **Phase 28 (a details-overlay key acts on the overlay's host)**: for
+  evo-prod's `[d]` on a dune row, which an operator looked for under `[Enter]`.
+  A `--mode details` binding's commands went out as typed (`_dispatch_mode_key`
+  called `_dispatch_cmd` raw), so `%h` reached the command unexpanded and a key
+  bound for the overlay could not name the host it was pressed over. Now a
+  details binding goes through `_execute_binding(binding, entry=details_monitor)`:
+  its `%h`/`%i`/`%r`… are the overlay's host — not the cursor's, which a
+  browser's `:select` can move meanwhile — and a `:mux` in it gets that host's
+  `:prog-options` and relay (`_mux_entry`, read by `_cmd_mux`). **A behaviour
+  change for existing details bindings**: `%<letter>` is now expanded, so a literal
+  `%` is `%%`, and a variable the host lacks is the usual warning with nothing run.
+  The overlay closes when the binding leaves something to answer — a pre-filled
+  command line (edit mode) or a prompt (`:mux` outside a multiplexer asks to
+  relaunch in one): the run loop gives the overlay every key, so either would wait
+  unanswerable behind it; `c`'s fall-through to the normal binding is skipped then
+  too. The
+  overlay's footer names the user's own details keys beside `[c] SSH connect`
+  (`_details_key_hints`: the `--hint`, else `[key] --desc`); the bottom bar,
+  where hints go, is covered by the overlay. Defaults are unchanged, `c`'s
+  close-then-normal-dispatch included.
 - **Phase 27 (an empty text reading clears it)**: for evo-prod's dune rows,
   whose `[Enter]` overlay lists the tasks in error one per fixed key
   (`dunebad1`..`dunebad9`). A key a round leaves out keeps its last text with
@@ -2347,6 +2367,8 @@ Users write `:bind-key` directives:
 - Normal mode: `_dispatch_key(key)` walks the trie and calls `_dispatch_cmd()`.
 - Overlay modes: `_dispatch_mode_key(mode, key)` resolves `_key_trie` in that
   mode bucket and calls `_dispatch_cmd()`; it returns False when nothing is bound.
+  A `details` binding instead goes through `_execute_binding(binding,
+  entry=details_monitor)`, so its `%vars` are the overlay's host (Phase 28).
 - The main input loop **must not** contain bare `if key == ord('x')` checks for anything user-rebindable.
 - `_dispatch_mode_key` runs **before** `_dispatch_overlay_nav_key`, which is only
   a fallback for keys with no binding. Reversing that order makes every overlay
