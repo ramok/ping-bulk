@@ -20,6 +20,7 @@ import tempfile
 import re
 import secrets
 import select
+import selectors
 import shlex
 import shutil
 import signal
@@ -1466,6 +1467,9 @@ example.com:443
 # hosts, '## sections', :let, :prog-options, :probe-source, :probe.  One-shot:
 # it runs again on :edit and :reload.  If it fails the hosts it printed last
 # time are kept.  No shell, no stdin, 30 s limit (--timeout S, at most 300).
+# A reload runs it in the background: the old hosts stay on screen under a
+# RELOAD banner (Ctrl-C abandons it).  PING_BULK_PROGRESS=1 is in its
+# environment; a 'progress: <text>' line on its stderr shows in that banner.
 # :source! --timeout 10 /usr/local/bin/fleet-hosts
 # :dump-script <file> saves the fleet as it is now, with each :source! replaced
 # by the output it printed last time (nothing is run); --hosts-only, --force.
@@ -1761,13 +1765,20 @@ def _is_glob(pattern):
 _PATH_DIRECTIVES = frozenset({'log', 'save', 'source'})
 
 # ':source!' runs a command and reads hosts from what it prints.  Bounded three
-# ways, because the command is somebody else's code and this runs on the thread
-# that draws the screen: how long, how much, and how deep it may nest itself.
+# ways, because the command is somebody else's code: how long, how much, and how
+# deep it may nest itself.  A reload runs it off the thread that draws the screen
+# (_SourcePrefetch); the first load and a typed ':source!' still wait for it.
 _SOURCE_CMD_TIMEOUT = 30.0
 _SOURCE_CMD_TIMEOUT_MAX = 300.0
 _SOURCE_CMD_MAX_BYTES = 4 * 1024 * 1024
 _SOURCE_CMD_MAX_DEPTH = 3
 _SOURCE_CMD_STDERR_LINES = 20
+# A ':source!' command may say what it is doing while it runs: its environment
+# carries _SOURCE_PROGRESS_ENV=1, and a stderr line that starts with the prefix
+# is progress — shown in the RELOAD banner while a reload waits for it, never
+# filed in the event log as the command's other stderr lines are.
+_SOURCE_PROGRESS_ENV = 'PING_BULK_PROGRESS'
+_SOURCE_PROGRESS_PREFIX = 'progress: '
 
 
 def _unknown_directive_warn(cmd_word):
@@ -9798,6 +9809,76 @@ poll();
 """
 
 
+class _SourcePrefetch:
+    """A reload's ':source!' commands, run on a thread of their own.
+
+    A reload re-runs every ':source!' line, and used to do it inside the reload
+    itself: after the host list had been emptied, on the thread that draws the
+    screen.  A generator that sweeps a network for twenty seconds froze the
+    screen for twenty seconds and said nothing.  Now the commands run here
+    first, while the old hosts go on pinging, and the reload is applied only
+    once all of them are done — from their saved output, so the in-place reload
+    itself is as quick as for a file with no ':source!' line.
+
+    Only this thread writes *results*; the screen reads *index*, *progress* and
+    *started* (single attribute reads) and *done*.  *cancel* abandons it: the
+    running command is killed and nothing after it is run.
+    """
+
+    def __init__(self, hosts_file, jobs, run):
+        self.hosts_file = hosts_file
+        self.jobs = jobs            # [(key, argv, timeout), ...] in file order
+        self.results = {}           # key -> (text, stderr_lines, problem)
+        self.index = 0              # 1-based: the command running now
+        self.progress = ''          # its latest progress line
+        self.started = time.monotonic()
+        self.cancel = threading.Event()
+        self.error = None           # what stopped the thread early, if anything
+        self._run = run
+        self._thread = None
+
+    def start(self):
+        self._thread = _spawn(self._work, 'source-prefetch')
+
+    def join(self, timeout=None):
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    @property
+    def done(self):
+        return self._thread is None or not self._thread.is_alive()
+
+    def label(self):
+        """What the banner says it is waiting for: the latest progress line,
+        else the command line itself."""
+        if self.done and not self.cancel.is_set():
+            return "done — applied once the overlay or prompt is closed"
+        if self.progress:
+            return self.progress
+        i = max(self.index, 1) - 1
+        return f"running {self.jobs[i][0]}" if self.jobs else ''
+
+    def _work(self):
+        # A command that is not in *results* when the reload is applied is run
+        # there, as before — so an exception here costs only the background,
+        # and the reload says so (_reload_tick).
+        try:
+            for i, (key, argv, timeout) in enumerate(self.jobs, 1):
+                if self.cancel.is_set():
+                    return
+                self.index, self.progress = i, ''
+                self.results[key] = self._run(argv, timeout,
+                                              on_progress=self._said,
+                                              cancel=self.cancel)
+        except Exception as exc:
+            self.error = exc
+
+    def _said(self, text):
+        # Drawn on the banner row as is: a tab, \r or escape would garble it.
+        self.progress = ''.join(ch if ch.isprintable() else ' '
+                                for ch in text)[:200]
+
+
 class Application:
     def __init__(self, entries, log_file=None, hosts_file=None, kiosk_mode=False):
         """Initialise the application from an ordered list of entry tuples.
@@ -13493,6 +13574,13 @@ class Application:
         needs to know how many banner rows are active can call:
             n = sum(1 for _ in self._mode_banners())
         """
+        job = self._reload_job
+        if job is not None:
+            secs = int(time.monotonic() - job.started)
+            count = (f" {max(job.index, 1)}/{len(job.jobs)}"
+                     if len(job.jobs) > 1 else '')
+            yield (f"  ⟳  RELOAD{count}  {secs}s  [Ctrl-C] abandon  "
+                   f"{job.label()}"), curses.A_REVERSE | curses.A_BOLD
         if self.history_offset > 0:
             n = self.history_offset
             label = (f"  ⏸  HISTORY  ←{n} step{'s' if n != 1 else ''} back"
@@ -16549,7 +16637,7 @@ class Application:
                 self.add_event("exec", shlex.join(sys.argv), level=LEVEL_TRACE)
                 os.execvp(sys.argv[0], sys.argv)
             elif key == ord('2'):
-                self._edit_reload_inplace(file)
+                self._reload_start(file)
                 self.prompt = None
             else:  # 3, Esc, or any other key
                 self.prompt = None
@@ -17216,46 +17304,158 @@ class Application:
     source_cache: dict = {}
     _source_depth = 0
     _startup_entries = ()
+    # A reload waiting for its ':source!' commands (_SourcePrefetch), and, while
+    # it is applied, what they printed — read by _cmd_source_bang instead of
+    # running them again.
+    _reload_job = None
+    _source_prefetched: dict = {}
 
-    def _run_source_command(self, argv, timeout):
+    def _run_source_command(self, argv, timeout, on_progress=None, cancel=None):
         """Run *argv* and return ``(stdout_text, stderr_lines, problem)``.
 
         *problem* is None on success, otherwise one line saying why nothing
         should be loaded.  No shell, no stdin and no controlling terminal: a
         command that wants to ask somebody something must fail instead, since
         the screen it would write on belongs to curses.
+
+        Its environment carries ``PING_BULK_PROGRESS=1``, and a stderr line
+        that starts with ``progress: `` says what it is doing: the rest of the
+        line goes to *on_progress* the moment it arrives, and such lines are
+        never among the *stderr_lines* returned, which the caller files as
+        warnings.  *cancel*, a :class:`threading.Event`, abandons the command
+        (killed, *problem* says so).  Both serve a reload that runs the command
+        off the screen's thread (_SourcePrefetch); a caller that waits for it
+        passes neither, and its progress lines are simply dropped.
         """
+        env = _ssh_child_env()
+        env[_SOURCE_PROGRESS_ENV] = '1'
         try:
             proc = subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, start_new_session=True,
-                env=_ssh_child_env())
+                stderr=subprocess.PIPE, start_new_session=True, env=env)
         except (OSError, ValueError) as exc:
             return '', [], f"cannot run {argv[0]!r}: {exc}"
+        out, lines, problem = self._read_source_command(proc, timeout,
+                                                        on_progress, cancel)
+        lines = [ln for ln in lines if ln.strip()][-_SOURCE_CMD_STDERR_LINES:]
+        if problem:
+            return '', lines, problem
+        if proc.returncode != 0:
+            return '', lines, f"exited with status {proc.returncode}"
+        return out.decode('utf-8', errors='replace'), lines, None
+
+    @staticmethod
+    def _read_source_command(proc, timeout, on_progress=None, cancel=None):
+        """Read *proc*'s stdout and stderr until it ends, as communicate()
+        would, but stderr a line at a time, so a progress line is passed on
+        while the command still runs.  Returns ``(stdout_bytes, stderr_lines,
+        problem)`` with *proc* reaped.  A timeout, *cancel* or more than 4 MiB
+        on stdout kills the command's whole process group (it was started in a
+        session of its own) and is the *problem*.
+        """
+        sel = selectors.DefaultSelector()
+        sel.register(proc.stdout, selectors.EVENT_READ, 'out')
+        sel.register(proc.stderr, selectors.EVENT_READ, 'err')
+        # Only the last few stderr lines are ever shown, and a line is cut at
+        # 64 KiB: a command that floods stderr costs neither memory nor time.
+        out, out_len, pending = [], 0, b''
+        lines = deque(maxlen=_SOURCE_CMD_STDERR_LINES)
+        problem = None
+        deadline = time.monotonic() + timeout
+
+        def stderr_line(raw):
+            text = raw.decode('utf-8', errors='replace').rstrip()
+            if text.startswith(_SOURCE_PROGRESS_PREFIX):
+                if on_progress is not None:
+                    on_progress(text[len(_SOURCE_PROGRESS_PREFIX):].strip())
+            elif text.strip():
+                lines.append(text)
+
         try:
-            out, err = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+            while sel.get_map() and problem is None:
+                if cancel is not None and cancel.is_set():
+                    problem = "abandoned"
+                    break
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    problem = f"timed out after {timeout:g}s"
+                    break
+                for key, _ in sel.select(min(left, 0.1)):
+                    data = os.read(key.fileobj.fileno(), 65536)
+                    if not data:
+                        sel.unregister(key.fileobj)
+                    elif key.data == 'out':
+                        out.append(data)
+                        out_len += len(data)
+                        if out_len > _SOURCE_CMD_MAX_BYTES:
+                            problem = (f"printed more than "
+                                       f"{_SOURCE_CMD_MAX_BYTES // 1024 // 1024}"
+                                       f" MiB")
+                    else:
+                        pending += data
+                        *whole, pending = pending.split(b'\n')
+                        for raw in whole:
+                            stderr_line(raw)
+                        if len(pending) > 65536:
+                            stderr_line(pending[:65536])
+                            pending = b''
+            if pending:
+                stderr_line(pending)
+            # Both pipes closed; the command may still be running (it closed
+            # them, or handed them to nobody).  It has what is left of its time,
+            # and is waited for in slices so that *cancel* still reaches it.
+            while problem is None and proc.poll() is None:
+                if cancel is not None and cancel.is_set():
+                    problem = "abandoned"
+                elif time.monotonic() >= deadline:
+                    problem = f"timed out after {timeout:g}s"
+                else:
+                    time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+        except Exception as exc:        # a failed read must not leave it running
+            problem = f"could not read its output: {exc}"
+        finally:
+            sel.close()
+        if problem is not None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
-            out, err = proc.communicate()
-            problem = f"timed out after {timeout:g}s"
-            return '', self._tail_lines(err), problem
-        lines = self._tail_lines(err)
-        if proc.returncode != 0:
-            return '', lines, f"exited with status {proc.returncode}"
-        if len(out) > _SOURCE_CMD_MAX_BYTES:
-            return '', lines, (f"printed more than "
-                               f"{_SOURCE_CMD_MAX_BYTES // 1024 // 1024} MiB")
-        return out.decode('utf-8', errors='replace'), lines, None
+            proc.wait()
+        for pipe in (proc.stdout, proc.stderr):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        return b''.join(out), lines, problem
 
-    @staticmethod
-    def _tail_lines(raw):
-        """The last few non-empty lines of a captured stderr."""
-        text = raw.decode('utf-8', errors='replace')
-        lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
-        return lines[-_SOURCE_CMD_STDERR_LINES:]
+    def _source_bang_args(self, args):
+        """``(key, argv, timeout, refusal)`` for a ':source!' argument string.
+
+        *key* is the command text with any ``--timeout`` removed: what its
+        output is filed under.  *refusal* is the line to refuse with, else None.
+        """
+        rest = args.strip()
+        timeout = _SOURCE_CMD_TIMEOUT
+        if rest.startswith('--timeout'):
+            head, _, rest = rest.partition(' ')
+            val, _, rest = rest.strip().partition(' ')
+            try:
+                timeout = float(val)
+            except ValueError:
+                return rest, [], timeout, f"source!: bad --timeout {val!r}"
+            if not 0 < timeout <= _SOURCE_CMD_TIMEOUT_MAX:
+                return rest, [], timeout, (
+                    f"source!: --timeout must be between 0 and "
+                    f"{_SOURCE_CMD_TIMEOUT_MAX:g} seconds")
+            rest = rest.strip()
+        if not rest:
+            return rest, [], timeout, ("source!: usage: :source! [--timeout S] "
+                                       "<command...>")
+        try:
+            argv = shlex.split(rest)
+        except ValueError as exc:
+            return rest, [], timeout, f"source!: {exc}"
+        return rest, argv, timeout, None
 
     def _cmd_source_bang(self, args=''):
         """:source! [--timeout SECONDS] <command...> — hosts from a command.
@@ -17276,33 +17476,19 @@ class Application:
         is written to the event log either way.  The command has no terminal
         and no stdin.
 
+        A reload (':reload', ':edit') runs the file's ':source!' commands
+        before it touches the screen, in the background: the old hosts keep
+        pinging under a RELOAD banner until they are done, and Ctrl-C abandons
+        the reload.  The command finds ``PING_BULK_PROGRESS=1`` in its
+        environment; a ``progress: <text>`` line on its stderr is shown in that
+        banner and kept out of the event log.
+
         Under '--kiosk' it is declared in the hosts file, never typed, and the
         command must pass the same check as a ':probe-source --local' one.
         """
-        rest = args.strip()
-        timeout = _SOURCE_CMD_TIMEOUT
-        if rest.startswith('--timeout'):
-            head, _, rest = rest.partition(' ')
-            val, _, rest = rest.strip().partition(' ')
-            try:
-                timeout = float(val)
-            except ValueError:
-                self._refuse("cmd", f"source!: bad --timeout {val!r}")
-                return
-            if not 0 < timeout <= _SOURCE_CMD_TIMEOUT_MAX:
-                self._refuse("cmd",
-                    f"source!: --timeout must be between 0 and "
-                    f"{_SOURCE_CMD_TIMEOUT_MAX:g} seconds")
-                return
-            rest = rest.strip()
-        if not rest:
-            self._refuse("cmd", "source!: usage: :source! [--timeout S] "
-                                "<command...>")
-            return
-        try:
-            argv = shlex.split(rest)
-        except ValueError as exc:
-            self._refuse("cmd", f"source!: {exc}")
+        rest, argv, timeout, refusal = self._source_bang_args(args)
+        if refusal:
+            self._refuse("cmd", refusal)
             return
         if self.kiosk_mode:
             if not self._loading_file:
@@ -17318,7 +17504,12 @@ class Application:
                                 f"output must not source itself")
             return
 
-        text, stderr, problem = self._run_source_command(argv, timeout)
+        if self._source_depth == 0 and rest in self._source_prefetched:
+            # a reload ran the file's own line already; one a command printed
+            # (nested) runs for real, as it always did
+            text, stderr, problem = self._source_prefetched[rest]
+        else:
+            text, stderr, problem = self._run_source_command(argv, timeout)
         for line in stderr:
             self.add_event("warn", f"source! {argv[0]}: {line}")
         if problem:
@@ -17356,7 +17547,8 @@ class Application:
 
         The same in-place reload ':edit' ends with: hosts whose line did not
         change keep running, and every ':source!' command runs again.  It is
-        how a generated host list is refreshed.
+        how a generated host list is refreshed.  The ':source!' commands run
+        first, in the background (see _reload_start).
         """
         if not self.hosts_file:
             if self.hosts_pipe:
@@ -17367,7 +17559,104 @@ class Application:
                 self._refuse("cmd",
                     "reload: no hosts file loaded (use -f <file>)")
             return
-        self._edit_reload_inplace(self.hosts_file)
+        self._reload_start(self.hosts_file)
+
+    def _reload_start(self, hosts_file):
+        """Reload *hosts_file* in place: at once when it names no ':source!'
+        command, else once its commands have run in the background
+        (_SourcePrefetch).  Meanwhile the old hosts stay on screen, pinging,
+        under a RELOAD banner, and Ctrl-C abandons the reload.  A second reload
+        while one waits is refused rather than queued.
+        """
+        job = self._reload_job
+        if job is not None:
+            self._refuse("cmd",
+                f"reload: already running for "
+                f"{int(time.monotonic() - job.started)}s — Ctrl-C abandons it")
+            return
+        jobs = self._source_bang_jobs(hosts_file)
+        if not jobs:
+            self._edit_reload_inplace(hosts_file)
+            return
+        job = _SourcePrefetch(hosts_file, jobs, self._run_source_command)
+        self._reload_job = job
+        job.start()
+
+    def _source_bang_jobs(self, hosts_file):
+        """The ':source!' lines of *hosts_file* as ``(key, argv, timeout)``,
+        read without applying anything: the file is parsed with a copy of the
+        variables, and nothing is run.  A line that would be refused, and one
+        in a file this file ':source's, is not here: the reload itself runs or
+        refuses it, as it always did.
+        """
+        try:
+            entries = parse_hosts_file(hosts_file,
+                                       variables=dict(self.variables))
+        except Exception:
+            return []
+        jobs, seen = [], set()
+        for kind, *rest in entries:
+            parts = rest[0].split(None, 1) if kind == 'cmd' and rest else []
+            if not parts or parts[0].lower() != ':source!':
+                continue
+            key, argv, timeout, refusal = self._source_bang_args(
+                parts[1] if len(parts) > 1 else '')
+            if refusal or key in seen:
+                continue
+            if self.kiosk_mode and not self._kiosk_probe_cmd_allowed(
+                    key, quiet=True):
+                continue
+            seen.add(key)
+            jobs.append((key, argv, timeout))
+        return jobs
+
+    def _reload_tick(self):
+        """Apply a pending reload whose ':source!' commands have all run.
+
+        Called by the main loop before each frame, so the reload happens on the
+        screen's thread, as it always did — only the waiting moved.
+        """
+        job = self._reload_job
+        if job is None or not job.done or self._reload_held():
+            return
+        self._reload_job = None
+        if job.cancel.is_set():
+            return
+        if job.error is not None:
+            self.add_event("warn",
+                f"reload: running ':source!' in the background failed "
+                f"({job.error}) — running it now")
+        self._source_prefetched = job.results
+        try:
+            self._edit_reload_inplace(job.hosts_file)
+        finally:
+            self._source_prefetched = {}
+
+    def _reload_held(self):
+        """Whether a finished reload must wait: an overlay, a prompt, the ':'
+        line or a half-typed key sequence is open, and each can hold a host or
+        an index the reload replaces.  A typed ':reload' could only ever run
+        with all of them closed."""
+        return bool(self.help_open or self.details_open
+                    or self.prompt is not None or self.cmd is not None
+                    or self._key_seq)
+
+    def _reload_abandon(self):
+        """Stop a pending reload: its command is killed, the hosts on screen
+        stay as they are, and nothing of it is applied.  False when there was
+        none."""
+        job = self._reload_job
+        if job is None:
+            return False
+        self._reload_job = None
+        job.cancel.set()
+        # The operator's own key, so said at the default level and in the
+        # status bar ('cmd' events are LEVEL_INFO: see _refuse).
+        text = (f"reload: abandoned after {int(time.monotonic() - job.started)}s"
+                f" — the hosts on screen are kept")
+        self.add_event("cmd", text, level=LEVEL_NORMAL)
+        self._status_msg = {'text': text, 'expires': time.time() + 4.0}
+        return True
 
     def _source_bang_entries(self, args):
         """Parsed output of a ``:source!`` line as last run, or None.
@@ -19162,7 +19451,7 @@ class Application:
             f"{tag}kiosk mode: path not in allowed directories — {path}")
         return False
 
-    def _kiosk_probe_cmd_allowed(self, cmd: str) -> bool:
+    def _kiosk_probe_cmd_allowed(self, cmd: str, quiet=False) -> bool:
         """Check a probe command is admin-owned before running it in kiosk mode.
 
         The hosts file in a kiosk deployment is admin-controlled, so a probe
@@ -19176,51 +19465,51 @@ class Application:
         Only the first token is checked, so the command has to be a script
         rather than an inline pipeline — an inline command has no file whose
         ownership could be verified.  Returns True when allowed, and logs the
-        reason when not.
+        reason when not — unless *quiet*: a reload asks before it runs a
+        ':source!' command in the background, and the reload proper asks again
+        and says why.
         """
+        def refuse(text):
+            if not quiet:
+                self.add_event("cmd", text)
+            return False
+
         # Only the first token can be ownership-checked, so anything that would
         # let the rest of the string become a second command must be refused —
         # otherwise '/usr/bin/true; curl … | sh' passes a check on /usr/bin/true
         # and runs whatever follows on every host.
         bad = [c for c in ';|&`$><\n' if c in cmd]
         if bad:
-            self.add_event("cmd",
+            return refuse(
                 f"probe: kiosk mode: {''.join(bad)!r} not allowed in the command "
                 f"— name a script, not a shell pipeline")
-            return False
         first = cmd.split()[0] if cmd.split() else ''
         if not first.startswith('/'):
-            self.add_event("cmd",
+            return refuse(
                 f"probe: kiosk mode needs an absolute path to a script, "
                 f"not {first!r}")
-            return False
         path = os.path.realpath(first)
         try:
             st = os.stat(path)
         except OSError as e:
-            self.add_event("cmd", f"probe: kiosk mode: cannot stat {path}: {e}")
-            return False
+            return refuse(f"probe: kiosk mode: cannot stat {path}: {e}")
         if not stat.S_ISREG(st.st_mode):
-            self.add_event("cmd", f"probe: kiosk mode: {path} is not a regular file")
-            return False
+            return refuse(f"probe: kiosk mode: {path} is not a regular file")
         if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-            self.add_event("cmd",
+            return refuse(
                 f"probe: kiosk mode: {path} is group- or world-writable")
-            return False
         # Walk the parents: a writable directory means the file can be replaced.
         parent = os.path.dirname(path)
         while True:
             try:
                 pst = os.stat(parent)
             except OSError as e:
-                self.add_event("cmd",
+                return refuse(
                     f"probe: kiosk mode: cannot stat {parent}: {e}")
-                return False
             if pst.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-                self.add_event("cmd",
+                return refuse(
                     f"probe: kiosk mode: {parent} is group- or world-writable, "
                     f"so {path} can be replaced")
-                return False
             if parent == '/':
                 break
             parent = os.path.dirname(parent)
@@ -21710,6 +21999,8 @@ class Application:
                 # should be visible in this frame, not the next one.
                 if self._web_queue:
                     self._web_drain()
+                if self._reload_job is not None:
+                    self._reload_tick()
                 stdscr.erase()
                 height, width = stdscr.getmaxyx()
 
@@ -21919,9 +22210,10 @@ class Application:
                 if key == ord(':'):
                     self._open_cmd_line()
                     continue
-                if key == 3:  # Ctrl+C — quit confirmation (re-press pattern)
-                    self._key_seq = []
-                    self._cmd_quit('--confirm')
+                if key == 3:  # Ctrl+C — abandon a pending reload, else quit
+                    self._key_seq = []                 # confirmation (re-press)
+                    if not self._reload_abandon():
+                        self._cmd_quit('--confirm')
                     continue
                 # ── Trie lookup with context resolution ───────────────────
                 ctx_keys = set(self._binding_context().keys())
@@ -21983,6 +22275,14 @@ class Application:
             # leave it open until exit, and under systemd 'Restart=always'
             # that raced the next bind.
             self._web_stop(quiet=True)
+            # A reload still waiting: its command was started in a session of
+            # its own, so nothing else would stop it.  Its thread kills it
+            # within a tenth of a second of being told.
+            job = self._reload_job
+            if job is not None:
+                self._reload_job = None
+                job.cancel.set()
+                job.join(2.0)
             for monitor in self.monitors:
                 monitor.stop()
             self._stop_probe_readers()

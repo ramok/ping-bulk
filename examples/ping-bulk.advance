@@ -128,6 +128,9 @@
 # hosts, '## sections', :let, :prog-options, :probe-source, :probe.  One-shot:
 # it runs again on :edit and :reload.  If it fails the hosts it printed last
 # time are kept.  No shell, no stdin, 30 s limit (--timeout S, at most 300).
+# A reload runs it in the background: the old hosts stay on screen under a
+# RELOAD banner (Ctrl-C abandons it).  PING_BULK_PROGRESS=1 is in its
+# environment; a 'progress: <text>' line on its stderr shows in that banner.
 # :source! --timeout 10 /usr/local/bin/fleet-hosts
 # :dump-script <file> saves the fleet as it is now, with each :source! replaced
 # by the output it printed last time (nothing is run); --hosts-only, --force.

@@ -1297,9 +1297,23 @@ Hosts and DNS
     declared in the hosts file, and the command is checked like a
     ``:probe-source`` one.
 
+    A reload runs the file's ``:source!`` commands first, in the background:
+    the hosts on screen keep pinging under a ``RELOAD`` banner that shows the
+    seconds so far and what the command last said it is doing, and the new
+    hosts appear once every command is done.  Ctrl-C abandons the reload
+    (the command is killed, the hosts on screen stay).  The command finds
+    ``PING_BULK_PROGRESS=1`` in its environment; a line ``progress: <text>``
+    on its stderr is that banner's text and never reaches the event log.  A
+    shell script reports progress with::
+
+        [ -n "$PING_BULK_PROGRESS" ] && echo "progress: sweeping eth1" >&2
+
 ``:reload``
     Re-read the hosts file in place, without an editor; ``:source!`` commands
-    run again.  Unchanged hosts keep their connections; a probe reader that
+    run again, in the background (see ``:source!``): a second ``:reload``
+    while they run is refused, Ctrl-C abandons it, and the new hosts wait for
+    an open overlay or prompt to close.  Unchanged hosts keep their
+    connections; a probe reader that
     gave up after a fatal ssh error is started again, once — if the cause is
     still there it gives up again (see the ``probe:`` line in the events).
     Not available for a hosts file read from a pipe.

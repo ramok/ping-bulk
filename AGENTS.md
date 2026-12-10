@@ -115,6 +115,29 @@ The repository is structured to keep the core application as a single deployable
 - Consider adding export functionalities (e.g., CSV/JSON output for metrics) if requested, keeping the single-file constraint in mind.
 
 ## 8. Recent Work
+- **Phase 29 (a reload no longer freezes the screen on a slow `:source!`)**: for
+  evo-prod's `ping --csv <roster>`, whose generator sweeps the bench for ~20 s on
+  every `:reload` — the screen stopped and said nothing the whole time.
+  `_edit_reload_inplace` empties the host list and then runs every `:source!`
+  inline, so a reload now runs the file's `:source!` commands FIRST, on a thread
+  of their own (`_SourcePrefetch`, started by `_reload_start` from `:reload` and
+  the "script changed" prompt's `2`): the old hosts keep pinging under a RELOAD
+  banner (elapsed seconds, the command's latest progress line, `[Ctrl-C]
+  abandon`), and once every command is done `_reload_tick` (the main loop, before
+  each frame) applies the unchanged in-place reload, where `_cmd_source_bang`
+  takes each command's saved output (`_source_prefetched`) instead of running it
+  again. A command the prefetch did not run (one in a file this file `:source`s,
+  one a `:let` typed meanwhile changed) runs inline as before. Ctrl-C at the top
+  level abandons a pending reload (`_reload_abandon`: the command's process group
+  killed, the hosts kept) instead of asking to quit; a second reload while one
+  waits is refused; quitting kills the command. **Progress is a protocol**: the
+  command's environment carries `PING_BULK_PROGRESS=1`, and a stderr line
+  starting `progress: ` is shown in the banner and never filed in the event log
+  (`_read_source_command` reads stderr a line at a time; a synchronous caller
+  drops such lines). In kiosk mode the prefetch asks `_kiosk_probe_cmd_allowed`
+  quietly (`quiet=True`) and leaves a refused command to the reload proper,
+  which refuses it aloud. The first load and a typed `:source!` still wait.
+  Tests: `tests/test_reload_background.py`.
 - **Phase 28 (a details-overlay key acts on the overlay's host)**: for
   evo-prod's `[d]` on a dune row, which an operator looked for under `[Enter]`.
   A `--mode details` binding's commands went out as typed (`_dispatch_mode_key`
@@ -1911,6 +1934,16 @@ write the store by name and are what `_save_config` emits. `:no-alarm` with no
 argument lists the globs and the overrides separately — it is the command that
 answers "why is this host marked?", and a decision it cannot show is worse than
 no answer.
+
+**A reload's `:source!` commands run before it, never inside it** (Phase 29).
+The reload empties `monitors`/`entries` before `_cmd_source` re-reads the file,
+so a command run there runs with an empty screen and a blocked main loop. They
+run first in `_SourcePrefetch`, and the in-place reload is applied only when all
+are done, from their saved output — so the three orderings above, the timeout
+and "keep the last hosts on failure" are untouched. Do not move the wait back
+inside `_edit_reload_inplace`, nor pump the screen from inside it: a frame drawn
+there shows an empty host list, and a key read there re-enters a half-torn
+reload.
 
 Still open: `prog_options` and `probe_defs` accumulate across a reload the way
 the other two did, so removing a `:prog-options` or `:probe` line has no effect

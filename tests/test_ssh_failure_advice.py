@@ -250,14 +250,18 @@ class TestNoConnectionCanAskAHuman:
 
     def test_every_connection_we_open_uses_it(self, pb):
         """The four spawns ping-bulk makes for itself. A new one that forgets
-        this reopens the GUI prompt for whichever host it reaches."""
+        this reopens the GUI prompt for whichever host it reaches.  The
+        ':source!' one adds PING_BULK_PROGRESS to the same environment."""
         import re
         src = io.open(pb.__file__, encoding='utf-8').read() if hasattr(pb, '__file__') else None
         if src is None:
             import pathlib
             src = pathlib.Path('/home/komar/work/github/ping-bulk.git/ping-bulk').read_text()
-        assert src.count('env=_ssh_child_env()') == 4, (
-            'expected the four self-opened connections to carry it')
+        assert src.count('env=_ssh_child_env()') == 3, (
+            'expected the three other self-opened connections to carry it')
+        assert ("env = _ssh_child_env()\n        env[_SOURCE_PROGRESS_ENV] = '1'"
+                in src), "the ':source!' command's environment"
+        assert src.count('start_new_session=True, env=env)') == 1
 
 
 class TestTheTipTableIsWellFormed:
